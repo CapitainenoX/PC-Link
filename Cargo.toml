@@ -1,0 +1,41 @@
+[package]
+name = "pclink"
+version = "0.1.0"
+edition = "2024"
+description = "Mount a remote machine as a local drive + remote terminal, through Cloudflare tunnels"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+axum = { version = "0.8", features = ["ws"] }
+dav-server = { version = "0.12", default-features = false, features = ["localfs", "proppatch"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
+http-body-util = "0.1"
+bytes = "1"
+futures-util = "0.3"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "http2", "stream", "json", "query"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+portable-pty = "0.9"
+ratatui = "0.30"
+crossterm = "0.29"
+vt100 = "0.18"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+rand = "0.9"
+anyhow = "1"
+sysinfo = { version = "0.37", default-features = false, features = ["system", "disk"] }
+url = "2"
+percent-encoding = "2"
+subtle = "2"
+parking_lot = "0.12"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Diagnostics_Etw", "Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
