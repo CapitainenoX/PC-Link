@@ -101,7 +101,7 @@ pub fn code_file() -> PathBuf {
 /// The code alone, so that "select all, copy" is enough.
 pub fn write_code(code: &str) -> Result<String> {
     let p = code_file();
-    std::fs::write(&p, code).with_context(|| format!("{}", p.display()))?;
+    write_private(&p, code).with_context(|| format!("{}", p.display()))?;
     Ok(format!("Code écrit dans « Code PC-Link.txt » ({})", p.parent().unwrap_or(&p).display()))
 }
 

@@ -348,9 +348,7 @@ impl App {
             Do::NewCode => self.job("changement du code", async {
                 let v = server::local(Head { op: "rotate".into(), ..Default::default() }).await?;
                 let c = v["code"].as_str().unwrap_or("").to_string();
-                if manage::code_file().exists() {
-                    let _ = manage::write_code(&c); // never leave a dead code on the Desktop
-                }
+                let _ = std::fs::remove_file(manage::code_file()); // the old code in it is dead
                 Ok(if copy(&c) { "Nouveau code actif et copié. L'ancien ne marche plus" } else { "Nouveau code actif. L'ancien ne marche plus" }.into())
             }),
             Do::ToggleTerm => self.cfg.terminal = !self.cfg.terminal,
