@@ -105,6 +105,7 @@ pub struct Running {
     pub port: u16,
 }
 
+#[derive(Clone)]
 struct Disk {
     name: String,
     path: PathBuf,
@@ -132,6 +133,11 @@ struct Door {
 }
 
 impl Door {
+    /// Same rights, new key. Never fails: a missing folder must not keep an old code alive.
+    fn with_key(&self, key: [u8; 32], a: Access) -> Arc<Door> {
+        Arc::new(Door { a, key, disks: self.disks.clone() })
+    }
+
     fn open(a: Access, key: [u8; 32]) -> Result<Arc<Door>> {
         let mut disks: Vec<Disk> = vec![];
         for s in &a.shares {
@@ -522,12 +528,13 @@ impl Server {
                 let k2 = o.key.clone();
                 let id = o.id.clone();
                 let change = move |c: &mut Config| c.accesses.iter_mut().filter(|x| x.id == id).for_each(|x| x.key = k2.clone());
-                if o.paused {
+                let live = self.doors.lock().iter().find(|x| x.a.id == o.id).cloned();
+                if live.is_none() {
                     let mut c = self.cfg.lock();
                     change(&mut c);
                     c.save();
-                } else {
-                    self.install(Door::open(o.clone(), key)?, change);
+                } else if let Some(d) = live {
+                    self.install(d.with_key(key, o.clone()), change);
                 }
                 log("WARN", format!("accès « {} » : nouveau code, l'ancien est refusé", o.name));
                 Ok(json!({ "code": self.code_of(&key) }))
@@ -576,9 +583,8 @@ impl Server {
     fn rotate(&self) -> Option<String> {
         let k = random();
         let _ = write_private(&state_dir().join("server.key"), hex(&k));
-        if let Ok(d) = Door::open(self.main().a.clone(), k) {
-            self.doors.lock()[0] = d;
-        }
+        let old = self.main();
+        self.doors.lock()[0] = old.with_key(k, old.a.clone());
         self.cut("");
         log("WARN", "nouveau code : l'ancien est refusé, connexions coupées");
         self.code()
@@ -1499,10 +1505,17 @@ async fn join_loop(st: Arc<Server>, link: Link) {
         st.state(None, "connexion au PC principal");
         match dial(&link, &Hello { node: true, name: st.name.clone() }).await {
             Ok((ns, route)) => {
-                let m = st.spawn_mux(ns, true, false, st.main());
+                let door = st.main();
+                let m = st.spawn_mux(ns, true, false, door.clone());
+                // Known to `cut`: when the rights change, this link closes and comes back with the new ones.
+                st.muxes.lock().push(("groupe".into(), String::new(), m.clone()));
+                if !Arc::ptr_eq(&door, &st.main()) {
+                    m.close();
+                }
                 st.state(None, format!("relié au groupe ({})", route.label()));
                 wait = 1;
                 m.closed().await;
+                st.muxes.lock().retain(|(_, _, m)| !m.is_dead());
                 st.state(None, "PC principal déconnecté, nouvel essai");
             }
             Err(e) => st.state(None, format!("groupe injoignable : {e:#}")),

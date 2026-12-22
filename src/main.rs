@@ -242,6 +242,8 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             if rest.iter().any(|a| a == "--settings") { println!("{}", ai::claude_settings(&ai::names(&links))) } else { println!("{}", ai::prompt(&links)) }
         }
         "access" => return rt.block_on(access(&Opts::parse(rest, &VALUED, false)?)),
+        #[cfg(debug_assertions)] // tests: what the panel sends when settings are applied
+        "__configure" => println!("{}", rt.block_on(server::local(Head { op: "configure".into(), cmd: std::fs::read_to_string(&rest[0])?, ..Default::default() }))?),
         "temp" => {
             let code = rest.first().context("usage : pclink temp CODE")?;
             Link::decode(code)?;
