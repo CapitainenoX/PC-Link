@@ -70,19 +70,23 @@ pclink type w4242 say hello     type a line, then show the screen
 - From a mounted drive (`Z:\project`), commands run in that same folder on the remote PC.
 - `PCLINK_CODE=…` or `--code` uses a code once, without saving it.
 
+### Explaining PC-Link to an AI
+
+*Réglages* → *Copier le prompt pour une IA*, then paste it into the conversation (or `pclink ai`). It
+names your connected PCs and drives, and tells the AI how to run commands, read terminals and check
+its work, without ever showing a code.
+
 ### Claude Code in auto mode
 
-Auto mode blocks what it takes for an unknown machine; it has no way to know the remote PC is yours.
-Tell it once, instead of turning permissions off:
+Auto mode blocks what it takes for an unknown machine. *Réglages* → *Claude Code en mode auto* tells it
+the PCs are yours: confirm once, then open a new Claude session. It adds to
+`%USERPROFILE%\.claude\settings.json`, leaves everything else in it alone, and keeps a copy next to it
+(`settings.avant-pclink.json`). The same button updates or removes it.
 
-1. `pclink ai --settings` (or *Réglages* → *Claude Code : mode auto*, which copies it).
-2. Paste it into `%USERPROFILE%\.claude\settings.json`, merging with what is already there. It must
-   be this file: auto mode ignores `autoMode` in a project's settings.
-3. Check with `claude auto-mode config`, then start a new session.
-
-Commands that only look (`status`, `terminals`, `screen`, `logs`) then run without a check. The rest
-is still judged, on its real text: PC-Link never encodes or wraps a command. Deletions and stops on
-the remote PC keep asking you. `pclink ai` prints a short guide to give to any agent.
+Commands that only look (`status`, `terminals`, `screen`, `logs`) then run without a check. The rest is
+still judged, on its real text; deletions and stops on the remote PC keep asking you. There is
+deliberately no command for this: an AI cannot switch it on for itself. `pclink ai --settings` prints
+the lines to add them by hand.
 
 ## Space and limits
 

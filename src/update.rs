@@ -77,6 +77,11 @@ pub fn apply(r: &Release) -> Result<String> {
     if crate::manage::installed() && me != crate::manage::installed_exe() {
         crate::manage::replace_exe(&tmp, &crate::manage::installed_exe())?;
     }
+    // The copy used by the automatic start, when PC-Link is not installed.
+    let boot = state_dir().join("bin").join("pclink.exe");
+    if boot.is_file() && boot != me {
+        let _ = crate::manage::replace_exe(&tmp, &boot);
+    }
     let _ = std::fs::remove_file(&tmp);
     let _ = std::fs::remove_file(state_dir().join("update.json"));
     Ok(format!("version {} installée. Relance PC-Link pour l'utiliser", r.version))

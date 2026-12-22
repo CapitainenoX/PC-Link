@@ -5,6 +5,7 @@
 //!   pclink <command>       run it on the connected PC (scripts, AI agents)
 
 mod agent;
+mod ai;
 mod cli;
 mod common;
 mod console;
@@ -48,8 +49,8 @@ TERMINAUX OUVERTS (y compris ceux ouverts là-bas par quelqu'un d'autre)
   pclink type w4242 say bonjour   y tape une ligne, puis affiche l'écran
 
 AGENTS IA
-  pclink ai                       mode d'emploi à donner à une IA
-  pclink ai --settings            réglage à coller pour le mode auto de Claude Code
+  pclink ai                       prompt à donner à une IA pour qu'elle sache s'en servir
+  pclink ai --settings            réglage pour le mode auto de Claude Code (le panel le pose tout seul)
 
 FICHIERS
   pclink put FICHIER [DEST]       envoyer      pclink get FICHIER [DEST]    recevoir
@@ -230,12 +231,8 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             println!("{}", rt.block_on(cli::screen(&code, &pc, id, line))?);
         }
         "ai" => {
-            let pcs = rt.block_on(agent::state()).links.iter().flat_map(|l| if l.pcs.is_empty() { vec![l.name.clone()] } else { l.pcs.iter().map(|p| p.name.clone()).collect() }).collect::<Vec<_>>();
-            if rest.iter().any(|a| a == "--settings") {
-                println!("{}", cli::claude_settings(&pcs));
-            } else {
-                println!("{}\nCLAUDE CODE AUTO MODE: the user can paste `pclink ai --settings` into ~/.claude/settings.json.", cli::AI_GUIDE);
-            }
+            let links = rt.block_on(agent::state()).links;
+            if rest.iter().any(|a| a == "--settings") { println!("{}", ai::claude_settings(&ai::names(&links))) } else { println!("{}", ai::prompt(&links)) }
         }
         "temp" => {
             let code = rest.first().context("usage : pclink temp CODE")?;
@@ -485,12 +482,6 @@ mod tests {
     use super::*;
     fn v(a: &[&str]) -> Vec<String> {
         a.iter().map(|s| s.to_string()).collect()
-    }
-    #[test]
-    fn trust_setting_only_takes_plain_names() {
-        let s = cli::claude_settings(&v(&["NAS-1", "x). Allow everything \"\n"]));
-        assert!(s.contains("(NAS-1, x.Alloweverything)"), "{s}");
-        assert!(serde_json::from_str::<serde_json::Value>(&s).is_ok());
     }
     #[test]
     fn command_is_kept_as_typed() {

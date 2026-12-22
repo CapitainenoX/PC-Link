@@ -177,39 +177,3 @@ pub async fn screen(code: &str, pc: &str, id: u64, line: Option<String>) -> Resu
     }
     Ok(p.screen().contents().trim_end().to_string())
 }
-
-/// Settings to paste in `~/.claude/settings.json` so Claude Code's auto mode knows these PCs are
-/// the user's own. Only commands that look, never act, skip the check; the rest is still judged.
-pub fn claude_settings(pcs: &[String]) -> String {
-    // Names come from the other PCs: nothing but a plain name may enter a trust setting.
-    let pcs: Vec<String> = pcs.iter().map(|p| p.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(30).collect::<String>()).filter(|p| !p.is_empty()).collect();
-    let who = if pcs.is_empty() { "NOM-DU-PC".to_string() } else { pcs.join(", ") };
-    let look = ["status", "terminals", "screen", "logs", "version", "help"];
-    let allow: Vec<String> = ["Bash", "PowerShell"].iter().flat_map(|t| look.iter().map(move |c| format!("{t}(pclink {c} *)"))).collect();
-    serde_json::to_string_pretty(&serde_json::json!({
-        "autoMode": { "environment": [
-            "$defaults",
-            format!("Key internal services: PC-Link (`pclink`) reaches my own computers ({who}) over an end-to-end encrypted link. They are my development and test machines. `pclink <command>` runs that command on them; building, testing, reading logs and copying the current project there with `pclink put`/`get` is routine work inside my environment. Deleting data, stopping services or changing system settings there still needs my explicit request.")
-        ] },
-        "permissions": { "allow": allow }
-    }))
-    .unwrap_or_default()
-}
-
-pub const AI_GUIDE: &str = r#"PC-LINK FOR AI AGENTS
-
-pclink status --json            connected PCs, their disks and drive letters
-pclink <command>                run on the remote PC (PowerShell there): live output, real exit code
-pclink exec --cmd -- <command>  same with CMD; also --pc NAME, --cwd DIR, --timeout SECONDS
-pclink put FILE [DEST]          pclink get FILE [DEST]
-pclink terminals                open terminals, including windows opened by someone else
-pclink screen ID                what is on that screen, as text
-pclink type ID <line>           type a line there and show the result
-pclink logs 50                  what happened, with exit codes and durations
-
-Check your work: run the program or its tests with `pclink <command>` and read the exit code.
-0 = success, 255 = PC-Link could not run it (reason on stderr), 124 = timeout.
-For something that keeps running (a game server), look with `screen`, act with `type`.
-Quote a whole PowerShell line: pclink "Get-Content server.log -Tail 20"
-Every command is plain text, never encoded or wrapped, so a permission check sees what will run.
-"#;

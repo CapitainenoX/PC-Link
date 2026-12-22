@@ -5,7 +5,7 @@ use super::*;
 use crate::agent::{self, LinkInfo, Req};
 use crate::common::*;
 use crate::server::{self, Config, Status};
-use crate::{lan, manage, mount, update};
+use crate::{ai, lan, manage, mount, update};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEventKind};
 use std::collections::VecDeque;
@@ -54,7 +54,10 @@ enum Do {
     Uninstall,
     Auto,
     Setup,
+    Prompt,
     Claude,
+    ClaudeOn,
+    ClaudeOff,
     CheckUpdate,
     Update,
     // answers
@@ -86,6 +89,7 @@ struct Snap {
     logs: Vec<(String, String)>,
     installed: bool,
     auto: bool,
+    claude: bool,
 }
 
 enum Msg {
@@ -352,7 +356,8 @@ impl App {
                     v.push(it(format!("{} Démarrage automatique", onoff(self.s.auto)), "partage et connexions reviennent à l'ouverture de session", Do::Auto));
                     v.push(it("Optimiser Windows (admin)", "fichiers de plus de 50 Mo, pare-feu du réseau local", Do::Setup));
                 }
-                v.push(it("Claude Code : mode auto", "copie le réglage qui lui dit que ces PC sont à toi", Do::Claude));
+                v.push(it("Copier le prompt pour une IA", "lui explique PC-Link et tes PC : colle-le dans la conversation", Do::Prompt));
+                v.push(it(format!("{} Claude Code en mode auto", onoff(self.s.claude)), if self.s.claude { "réglé : Entrée pour mettre à jour ou retirer" } else { "le régler pour qu'il puisse travailler sur tes PC" }, Do::Claude));
                 v.push(match &self.update {
                     Some(u) => it(format!("Mettre à jour vers {}", u.version), "", Do::Update),
                     None => it("Chercher une mise à jour", "", Do::CheckUpdate),
@@ -504,21 +509,45 @@ impl App {
                 self.job("réglage", async move { manage::set_autostart(on).map(|_| if on { "Démarrage automatique activé" } else { "Démarrage automatique désactivé" }.into()) });
             }
             Do::Setup => self.job("Windows va demander une autorisation", async { tokio::task::spawn_blocking(|| mount::setup().map(|_| "Windows est optimisé".to_string())).await? }),
+            Do::Prompt => {
+                let ok = copy(&ai::prompt(&self.s.agent.links));
+                self.say(if ok { "Prompt copié : colle-le dans la conversation avec ton IA" } else { "Copie impossible : tape « pclink ai » dans un terminal" }, ok);
+            }
             Do::Claude => {
-                let pcs: Vec<String> = self.s.agent.links.iter().flat_map(|l| if l.pcs.is_empty() { vec![l.name.clone()] } else { l.pcs.iter().map(|p| p.name.clone()).collect() }).collect();
-                let ok = copy(&crate::cli::claude_settings(&pcs));
+                let pcs = ai::names(&self.s.agent.links);
+                if pcs.is_empty() && !self.s.claude {
+                    self.say("Connecte d'abord un PC : le réglage doit le nommer", false);
+                    return false;
+                }
+                let mut items = vec![];
+                if !pcs.is_empty() {
+                    items.push(it(if self.s.claude { "Mettre à jour le réglage" } else { "Oui, régler Claude Code" }, "", Do::ClaudeOn));
+                }
+                if self.s.claude {
+                    items.push(it("Retirer le réglage", "", Do::ClaudeOff));
+                }
+                items.push(it("Annuler", "", Do::Close));
                 self.pop = Some(Pop::Menu {
-                    title: "Mode auto de Claude Code".into(),
+                    title: "Claude Code en mode auto".into(),
                     text: vec![
-                        if ok { "Le réglage est copié." } else { "Copie impossible : tape « pclink ai --settings »." }.into(),
+                        format!("Tu confirmes que ces PC sont à toi : {}.", pcs.join(", ")),
                         String::new(),
-                        "Colle-le dans le fichier .claude\\settings.json de ton profil. S'il contient déjà autoMode ou permissions, ajoute seulement les lignes nouvelles.".into(),
+                        "Claude pourra y lancer des commandes, compiler, tester et lire les journaux sans te demander à chaque fois. Supprimer ou arrêter quelque chose là-bas demandera toujours ton accord.".into(),
                         String::new(),
-                        "Il dit à Claude que ces PC sont à toi : il peut y lancer ses tests sans passer en « ignorer les permissions ». Supprimer ou arrêter quelque chose là-bas demande toujours ton accord.".into(),
+                        format!("Modifie {} ; le reste du fichier ne change pas et une copie est gardée à côté.", cut_left(&ai::claude_file().display().to_string(), 50)),
                     ],
-                    items: vec![it("Compris", "", Do::Close)],
+                    items,
                     sel: 0,
                 });
+            }
+            Do::ClaudeOn => {
+                self.pop = None;
+                let pcs = ai::names(&self.s.agent.links);
+                self.job("réglage de Claude Code", async move { ai::claude_setup(&ai::claude_file(), &pcs) });
+            }
+            Do::ClaudeOff => {
+                self.pop = None;
+                self.job("réglage de Claude Code", async { ai::claude_remove(&ai::claude_file()) });
             }
             Do::CheckUpdate => {
                 self.busy = Some("recherche de mise à jour".into());
@@ -1158,8 +1187,8 @@ fn spaced(n: &str) -> String {
 
 async fn snap() -> Snap {
     let (server, agent) = tokio::join!(server::status(), agent::state());
-    let (logs, installed, auto) = tokio::task::spawn_blocking(|| (read_logs(400), manage::installed(), manage::autostart())).await.unwrap_or_default();
-    Snap { server, agent, logs, installed, auto }
+    let (logs, installed, auto, claude) = tokio::task::spawn_blocking(|| (read_logs(400), manage::installed(), manage::autostart(), ai::claude_ready(&ai::claude_file()))).await.unwrap_or_default();
+    Snap { server, agent, logs, installed, auto, claude }
 }
 
 fn feed(rt: &Handle, tx: Sender<Msg>) -> tokio::task::JoinHandle<()> {
