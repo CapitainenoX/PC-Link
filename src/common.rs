@@ -36,7 +36,7 @@ impl Link {
             bail!("code invalide (trop court)");
         }
         let base = String::from_utf8(raw[32..].to_vec()).context("code invalide (adresse)")?;
-        if !(base.starts_with("https://") || base.starts_with("tcp://")) {
+        if !(base.starts_with("https://") || base.starts_with("tcp://") || base.starts_with("iroh:")) {
             bail!("code invalide (adresse)");
         }
         Ok(Link { base, key: raw[..32].try_into().unwrap() })
@@ -113,8 +113,12 @@ pub const T_FAIL: u8 = 8;
 pub struct Share {
     pub name: String,
     pub path: String,
+    /// Room left for others, and what the drive shows as its size.
     pub free: u64,
     pub total: u64,
+    /// Most others may add, in bytes (0 = no limit), and what they added.
+    pub limit: u64,
+    pub used: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

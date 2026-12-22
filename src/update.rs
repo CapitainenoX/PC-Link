@@ -19,7 +19,7 @@ pub struct Release {
     checked: u64,
 }
 
-fn newer(a: &str, b: &str) -> bool {
+pub fn newer(a: &str, b: &str) -> bool {
     let v = |s: &str| s.trim_start_matches('v').split('.').map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     v(a) > v(b)
 }

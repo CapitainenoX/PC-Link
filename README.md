@@ -77,6 +77,20 @@ Commands that only look (`status`, `terminals`, `screen`, `logs`) then run witho
 is still judged, on its real text: PC-Link never encodes or wraps a command. Deletions and stops on
 the remote PC keep asking you. `pclink ai` prints a short guide to give to any agent.
 
+## Space and limits
+
+A mounted drive shows the real space of the remote disk. To keep some for yourself, open the folder in
+*Partager ce PC* and set a limit in GB (or `pclink share D:\mc --max 50`): others cannot add more than
+that in total, and deleting gives room back. If the disk has less left than the limit, the drive shows
+what is really left. The limit covers drives and `pclink put`; a command typed in the terminal is not
+limited, so share *files only* when it must hold.
+
+## Updating another PC from here
+
+*Mes PC* → the PC → *Mettre à jour PC-Link*, or `pclink update NAME`. It fetches the official release,
+checks it, restarts, and comes back by itself within a minute or two with the same code. Works from
+version 0.2 on. Terminals opened with PC-Link there close, with what runs in them.
+
 ## Several PCs under one code
 
 ```
@@ -85,12 +99,15 @@ PC B   pclink share D:\mc E:\backup --files --join CODE
 You    pclink connect CODE                         A's terminal + B's two disks
 ```
 
-B reaches A by itself, so it needs neither its own code nor a tunnel. When A changes
+B reaches A by itself, so it needs no code of its own. When A changes
 its code, give the new one to B again (*Code du groupe*, or `--join`): it is never sent to members,
 because a stolen code is a reason to change it. In the panel: *Accès* → *groupe d'un autre PC*. Separate codes work side by side too.
 
 ## Security
 
+- Over the Internet, PCs find each other with [iroh](https://iroh.computer): they meet through its public
+  relays, then talk directly whenever their networks allow it. Relays see addresses and encrypted bytes,
+  nothing else. `--cloudflare` uses a Cloudflare tunnel instead (also the automatic fallback).
 - Every connection is encrypted between the two PCs with Noise (`NNpsk0`, X25519,
   ChaCha20-Poly1305), with new keys each time. The secret in the code is never sent: Cloudflare and
   the Wi-Fi only carry unreadable bytes, and a recorded session cannot be decrypted later.
@@ -104,19 +121,17 @@ because a stolen code is a reason to change it. In the panel: *Accès* → *grou
 ## Windows 7
 
 - Same exe. Terminals use the embedded winpty, because Windows 7 has no ConPTY.
-- Current `cloudflared` builds need Windows 10, so PC-Link fetches 2023.10.0 there, the last one
-  built with a compatible Go. It is old: if Cloudflare stops accepting it, use `--join` (the
-  Windows 7 PC connects out to a newer one) or `--lan`; neither needs cloudflared.
+- Only `--cloudflare` needs cloudflared; there PC-Link fetches 2023.10.0, the last build that runs on
+  Windows 7.
 - PowerShell is version 2 unless updated. `--cmd` uses CMD instead.
 
 ## Good to know
 
 - On the same network, PC-Link connects directly instead of going through the Internet.
-- The code is ready in seconds and works at once on the same network. Over the Internet, Cloudflare
-  may take a few minutes to activate a new address; the other PC keeps trying and connects by itself.
-- The address, and so the code, stays the same when sharing is restarted. It changes after a reboot or
-  *Arrêter le partage*. PCs on the same network find each other anyway. *Démarrage automatique*
-  brings sharing and connections back at logon.
+- The code is ready at once and never changes, not even after a reboot, until you change it yourself.
+  (With `--cloudflare` it changes after *Arrêter le partage* or a reboot, and a new address can take
+  minutes to work.)
+- *Démarrage automatique* brings sharing and connections back at logon.
 - Files over 50 MB on a drive need *Optimiser Windows* once (admin), a limit of Windows itself.
   `pclink put` / `get` have no limit.
 - Thousands of small files are slower on a drive than on a local disk: build on the remote PC.

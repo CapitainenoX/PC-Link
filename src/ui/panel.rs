@@ -1,4 +1,4 @@
-//! The panel: a menu on the left, one page on the right. Everything runs in background processes,
+//! The panel: a live dashboard and one page per subject. Everything runs in background processes,
 //! so opening it is immediate and closing it changes nothing.
 
 use super::*;
@@ -8,11 +8,12 @@ use crate::server::{self, Config, Status};
 use crate::{lan, manage, mount, update};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEventKind};
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
-const PAGES: [&str; 6] = ["Accueil", "Partager ce PC", "Mes PC", "PC du réseau", "Journal", "Réglages"];
+const PAGES: [&str; 6] = ["Tableau de bord", "Partager ce PC", "Mes PC", "PC du réseau", "Journal", "Réglages"];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Do {
@@ -25,7 +26,10 @@ enum Do {
     NewCode,
     ToggleTerm,
     AddDisk,
+    Disk(usize),
     DropDisk(usize),
+    Limit(usize),
+    NoLimit(usize),
     Route,
     Group,
     Start,
@@ -36,6 +40,8 @@ enum Do {
     Connect(String),
     Disconnect(String),
     Forget(String),
+    AskUpdate(String),
+    UpdatePc(String),
     CopyText(String),
     Explore(char),
     // local network
@@ -95,7 +101,6 @@ struct App {
     s: Snap,
     ready: bool,
     page: usize,
-    inside: bool, // focus: false = menu, true = page
     sel: usize,
     cfg: Config,
     show: bool,
@@ -110,6 +115,10 @@ struct App {
     scroll: usize,
     go: Option<String>, // open the terminal screen on this PC
     hits: Vec<(Rect, bool, usize)>,
+    /// Bytes per second received and sent, newest last.
+    hist: VecDeque<(u64, u64)>,
+    last: Option<(Instant, u64, u64)>,
+    enter: Option<Instant>,
 }
 
 fn onoff(b: bool) -> &'static str {
@@ -127,7 +136,9 @@ impl App {
             s: Snap::default(),
             ready: false,
             page: 0,
-            inside: false,
+            hist: VecDeque::new(),
+            last: None,
+            enter: None,
             sel: 0,
             cfg: Config::load().unwrap_or_default(),
             show: false,
@@ -151,6 +162,11 @@ impl App {
 
     /// Slow work in the background; its result shows at the bottom.
     fn job(&mut self, what: &str, f: impl Future<Output = Result<String>> + Send + 'static) {
+        // Slow PC, impatient fingers: starting the same thing twice would undo it.
+        if let Some(b) = &self.busy {
+            let m = format!("Patiente : {b} en cours");
+            return self.say(m, true);
+        }
         self.busy = Some(what.into());
         self.note = None;
         let tx = self.tx.clone();
@@ -180,7 +196,8 @@ impl App {
         match self.cfg.route.as_str() {
             "lan" => "réseau local seulement",
             "join" => "groupe d'un autre PC",
-            _ => "Internet (partout dans le monde)",
+            "cloudflare" => "Internet par Cloudflare (secours, plus lent à démarrer)",
+            _ => "Internet et réseau local",
         }
     }
 
@@ -260,7 +277,14 @@ impl App {
                 }
                 v.push(it(format!("{} Terminal", onoff(self.cfg.terminal)), "l'autre PC peut lancer des commandes ici", Do::ToggleTerm));
                 for (i, d) in self.cfg.shares.iter().enumerate() {
-                    v.push(it(format!("[x] {}", cut_left(d, 34)), "Entrée pour ne plus le partager", Do::DropDisk(i)));
+                    let max = self.cfg.limits.get(d).copied().unwrap_or(0.0);
+                    let free = crate::quota::free_space(std::path::Path::new(d)).0;
+                    let what = match max {
+                        0.0 => format!("{} libres, sans limite", human_bytes(free)),
+                        m if (m * (1u64 << 30) as f64) as u64 > free => format!("max {m} Go, mais il ne reste que {}", human_bytes(free)),
+                        m => format!("max {m} Go sur {} libres", human_bytes(free)),
+                    };
+                    v.push(it(format!("[x] {}", cut_left(d, 34)), what, Do::Disk(i)));
                 }
                 v.push(it("[+] Ajouter un dossier ou un disque", "chacun devient un lecteur chez l'autre", Do::AddDisk));
                 v.push(it("Accès", self.route(), Do::Route));
@@ -352,7 +376,26 @@ impl App {
                 Ok(if copy(&c) { "Nouveau code actif et copié. L'ancien ne marche plus" } else { "Nouveau code actif. L'ancien ne marche plus" }.into())
             }),
             Do::ToggleTerm => self.cfg.terminal = !self.cfg.terminal,
+            Do::Disk(i) => {
+                if let Some(d) = self.cfg.shares.get(i).cloned() {
+                    let (free, total) = crate::quota::free_space(std::path::Path::new(&d));
+                    self.pop = Some(Pop::Menu {
+                        title: cut_left(&d, 50),
+                        text: vec![format!("{} libres sur {}", human_bytes(free), human_bytes(total)), "La limite est ce que les autres peuvent ajouter ici, en tout.".into()],
+                        items: vec![it("Fixer une limite en Go", "", Do::Limit(i)), it("Sans limite", "", Do::NoLimit(i)), it("Ne plus partager ce dossier", "", Do::DropDisk(i)), it("Retour", "", Do::Close)],
+                        sel: 0,
+                    });
+                }
+            }
+            Do::Limit(i) => self.pop = Some(Pop::Input { title: "Limite en Go".into(), hint: "Le plus que les autres peuvent ajouter dans ce dossier. S'il reste moins de place sur le disque, c'est la place réelle qui compte.".into(), input: Input::default(), act: Do::Limit(i) }),
+            Do::NoLimit(i) => {
+                self.pop = None;
+                if let Some(d) = self.cfg.shares.get(i).cloned() {
+                    self.cfg.set_limit(&d, 0.0);
+                }
+            }
             Do::DropDisk(i) => {
+                self.pop = None;
                 if i < self.cfg.shares.len() {
                     self.cfg.shares.remove(i);
                 }
@@ -362,7 +405,7 @@ impl App {
                 self.pop = Some(Pop::Input { title: "Dossier à partager".into(), hint: "Un dossier (D:\\projets), un disque entier (E:\\) ou un partage réseau (\\\\PC\\dossier).".into(), input: Input::new(&cwd), act: Do::AddDisk })
             }
             Do::Route => {
-                self.cfg.route = match self.cfg.route.as_str() { "internet" => "lan", "lan" => "join", _ => "internet" }.into();
+                self.cfg.route = match self.cfg.route.as_str() { "internet" => "lan", "lan" => "cloudflare", "cloudflare" => "join", _ => "internet" }.into();
             }
             Do::Start => {
                 if self.cfg.route == "join" && Link::decode(&self.cfg.join).is_err() {
@@ -396,6 +439,21 @@ impl App {
             Do::Forget(id) => {
                 self.pop = None;
                 self.agent("suppression", "PC oublié", false, Req { op: "forget".into(), pc: id, ..Default::default() });
+            }
+            Do::AskUpdate(pc) => {
+                let open = self.s.agent.links.iter().flat_map(|l| &l.pcs).find(|p| p.name == pc).map_or(0, |p| p.terms.iter().filter(|t| !t.foreign).count());
+                let mut text = vec![format!("{pc} va chercher la nouvelle version et redémarrer PC-Link. Il est indisponible une à deux minutes, puis revient tout seul. Son code ne change pas.")];
+                if open > 0 {
+                    text.push(format!("Attention : {open} terminal(aux) ouvert(s) avec PC-Link là-bas vont se fermer, avec ce qui tourne dedans."));
+                }
+                self.pop = Some(Pop::Menu { title: "Mise à jour à distance".into(), text, items: vec![it("Mettre à jour maintenant", "", Do::UpdatePc(pc)), it("Annuler", "", Do::Close)], sel: 0 });
+            }
+            Do::UpdatePc(pc) => {
+                self.pop = None;
+                self.job(&format!("mise à jour de {pc}"), async move {
+                    let v = agent::call(Req { op: "update".into(), pc, ..Default::default() }).await?;
+                    Ok(v["message"].as_str().unwrap_or("fait").to_string())
+                });
             }
             Do::Explore(l) => {
                 self.pop = None;
@@ -488,6 +546,10 @@ impl App {
                     self.say(format!("Dossier introuvable : {v}"), false);
                 }
             }
+            Do::Limit(i) => match (v.trim_end_matches(|c: char| c.is_alphabetic() || c == ' ').replace(',', ".").parse::<f64>(), self.cfg.shares.get(i).cloned()) {
+                (Ok(gb), Some(d)) if gb >= 0.0 => self.cfg.set_limit(&d, gb),
+                _ => self.say("Écris un nombre de Go, par exemple 50", false),
+            },
             Do::AddCode => {
                 let codes: Vec<&str> = v.split_whitespace().collect();
                 match codes.iter().map(|c| Link::decode(c)).collect::<Result<Vec<_>>>() {
@@ -527,6 +589,10 @@ impl App {
                     items.push(it(format!("Ouvrir {c}: dans l'Explorateur"), format!("{} ({})", d.name, d.pc), Do::Explore(c)));
                 }
             }
+            for p in l.pcs.iter().filter(|_| l.online) {
+                let old = self.update.as_ref().is_some_and(|u| update::newer(&u.version, &p.version)) || update::newer(VERSION, &p.version);
+                items.push(it(format!("Mettre à jour PC-Link sur {}", p.name), format!("version {}{}", p.version, if old { ", ancienne" } else { "" }), Do::AskUpdate(p.name.clone())));
+            }
             items.push(it("Déconnecter", "retire ses disques", Do::Disconnect(l.id.clone())));
         } else {
             items.push(it("Connecter", "", Do::Connect(l.code.clone())));
@@ -551,7 +617,6 @@ impl App {
         self.page = p;
         self.sel = 0;
         self.scroll = 0;
-        self.inside = p != 4;
         if p == 3 {
             self.scan();
         }
@@ -560,13 +625,24 @@ impl App {
     fn on(&mut self, m: Msg) -> bool {
         match m {
             Msg::Snap(s) => {
+                let (rx, tx) = (s.agent.down + s.server.as_ref().map_or(0, |v| v.rx), s.agent.up + s.server.as_ref().map_or(0, |v| v.tx));
+                let mut moving = false;
+                if let Some((t, r0, t0)) = self.last {
+                    let dt = t.elapsed().as_secs_f64().max(0.05);
+                    self.hist.push_back(((rx.saturating_sub(r0) as f64 / dt) as u64, (tx.saturating_sub(t0) as f64 / dt) as u64));
+                    if self.hist.len() > 240 {
+                        self.hist.pop_front();
+                    }
+                    moving = self.page == 0;
+                }
+                self.last = Some((Instant::now(), rx, tx));
                 let first = !self.ready;
                 self.ready = true;
                 if first && let Some(sv) = &s.server {
                     self.cfg = sv.cfg.clone();
                 }
                 if *s == self.s && !first {
-                    return false;
+                    return moving;
                 }
                 self.s = *s;
                 // Someone on the network asks for the code: show it whatever the page.
@@ -628,6 +704,12 @@ impl App {
         if k.code == KeyCode::Char('c') && k.modifiers == KeyModifiers::CONTROL {
             return true;
         }
+        // A key held down, or pressed again while a slow console catches up, counts once.
+        if k.code == KeyCode::Enter {
+            if self.enter.replace(Instant::now()).is_some_and(|t| t.elapsed() < Duration::from_millis(250)) {
+                return false;
+            }
+        }
         if self.pop.is_some() && self.guard.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
             return false;
         }
@@ -677,20 +759,19 @@ impl App {
             KeyCode::Char(c) => KeyCode::Char("&é\"'(-".chars().position(|x| x == c).map_or(c, |i| (b'1' + i as u8) as char)),
             c => c,
         };
-        match (code, self.inside) {
-            (KeyCode::Char('q'), _) => return true,
-            (KeyCode::Esc | KeyCode::Left, true) => self.inside = false,
-            (KeyCode::Esc, false) => return true,
-            (KeyCode::Char(c @ '1'..='6'), _) => self.goto(c as usize - '1' as usize),
-            (KeyCode::PageUp, _) => self.scroll += 10,
-            (KeyCode::PageDown, _) => self.scroll = self.scroll.saturating_sub(10),
-            (KeyCode::Up, false) => self.peek((self.page + PAGES.len() - 1) % PAGES.len()),
-            (KeyCode::Down, false) => self.peek((self.page + 1) % PAGES.len()),
-            (KeyCode::Enter | KeyCode::Right | KeyCode::Tab, false) => self.inside = n > 0,
-            (KeyCode::Tab | KeyCode::BackTab, true) => self.inside = false,
-            (KeyCode::Up, true) if n > 0 => self.sel = (self.sel + n - 1) % n,
-            (KeyCode::Down, true) if n > 0 => self.sel = (self.sel + 1) % n,
-            (KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right, true) => {
+        let turn = |p: usize, d: usize| (p + d) % PAGES.len();
+        match code {
+            KeyCode::Char('q') => return true,
+            KeyCode::Esc if self.page == 0 => return true,
+            KeyCode::Esc => self.goto(0),
+            KeyCode::Left | KeyCode::BackTab => self.goto(turn(self.page, PAGES.len() - 1)),
+            KeyCode::Right | KeyCode::Tab => self.goto(turn(self.page, 1)),
+            KeyCode::Char(c @ '1'..='6') => self.goto(c as usize - '1' as usize),
+            KeyCode::PageUp => self.scroll += 10,
+            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
+            KeyCode::Up if n > 0 => self.sel = (self.sel + n - 1) % n,
+            KeyCode::Down if n > 0 => self.sel = (self.sel + 1) % n,
+            KeyCode::Enter | KeyCode::Char(' ') => {
                 if let Some(i) = self.items().get(self.sel) {
                     return self.act(i.act.clone());
                 }
@@ -698,12 +779,6 @@ impl App {
             _ => {}
         }
         false
-    }
-
-    /// Show a page while moving in the menu, without entering it.
-    fn peek(&mut self, p: usize) {
-        self.goto(p);
-        self.inside = false;
     }
 
     fn click(&mut self, x: u16, y: u16) -> bool {
@@ -717,7 +792,6 @@ impl App {
             self.goto(i);
             return false;
         }
-        self.inside = true;
         self.sel = i;
         self.items().get(i).map(|i| i.act.clone()).is_some_and(|a| self.act(a))
     }
@@ -732,7 +806,6 @@ impl App {
             text(f, a, "Agrandis la fenêtre");
             return;
         }
-        let wide = a.width >= 80;
         // Title bar, inverted.
         let host = host_name();
         let left = format!(" PC-LINK {VERSION}");
@@ -740,36 +813,28 @@ impl App {
         let pad = (a.width as usize).saturating_sub(left.chars().count() + right.chars().count());
         text(f, a, Span::styled(format!("{left}{}{right}", " ".repeat(pad)), sel().add_modifier(Modifier::BOLD)));
 
-        // Menu: a column when there is room, a line otherwise.
-        let body = if wide {
-            for (i, p) in PAGES.iter().enumerate() {
-                let r = Rect { x: a.x + 1, y: a.y + 2 + i as u16 * 2, width: 22, height: 1 };
-                let on = i == self.page;
-                let l = format!("{:<22}", format!(" {} {p}", i + 1));
-                text(f, r, Span::styled(l, if on && !self.inside { sel() } else if on { bold() } else { st(MID) }));
-                if on && self.inside {
-                    text(f, Rect { x: r.x, width: 1, ..r }, Span::styled("█", st(FG)));
-                }
-                self.hits.push((r, true, i));
-            }
-            Rect { x: a.x + 24, y: a.y + 1, width: a.width - 24, height: a.height - 3 }
+        // Pages in a row; short numbers when there is no room for names.
+        let full: usize = PAGES.iter().map(|p| p.chars().count() + 5).sum();
+        let mut x = a.x;
+        for (i, p) in PAGES.iter().enumerate() {
+            let on = i == self.page;
+            let l = if on || full <= a.width as usize { format!(" {} {p} ", i + 1) } else { format!(" {} ", i + 1) };
+            let w = l.chars().count() as u16;
+            let r = Rect { x, y: a.y + 1, width: w, height: 1 };
+            text(f, r, Span::styled(l, if on { sel().add_modifier(Modifier::BOLD) } else { st(MID) }));
+            self.hits.push((r, true, i));
+            x += w + if full <= a.width as usize { 1 } else { 0 };
+        }
+        let body = Rect { y: a.y + 2, height: a.height - 4, ..a };
+        if self.page == 0 && a.width >= 90 && a.height >= 24 {
+            self.draw_dash(f, body);
         } else {
-            let mut x = a.x;
-            for (i, p) in PAGES.iter().enumerate() {
-                let l = if i == self.page { format!(" {} {p} ", i + 1) } else { format!(" {} ", i + 1) };
-                let w = l.chars().count() as u16;
-                let r = Rect { x, y: a.y + 1, width: w, height: 1 };
-                text(f, r, Span::styled(l, if i == self.page && !self.inside { sel() } else if i == self.page { bold() } else { st(MID) }));
-                self.hits.push((r, true, i));
-                x += w;
-            }
-            Rect { x: a.x, y: a.y + 2, width: a.width, height: a.height - 4 }
-        };
-        let b = frame(PAGES[self.page], self.inside);
-        let r = b.inner(body);
-        f.render_widget(b, body);
-        let r = Rect { x: r.x + 1, width: r.width.saturating_sub(2), ..r };
-        if self.page == 4 { self.draw_logs(f, r) } else { self.draw_page(f, r) }
+            let b = frame(PAGES[self.page], true);
+            let r = b.inner(body);
+            f.render_widget(b, body);
+            let r = Rect { x: r.x + 1, width: r.width.saturating_sub(2), ..r };
+            if self.page == 4 { self.draw_logs(f, r) } else { self.draw_page(f, r) }
+        }
 
         let note = Rect { y: a.bottom() - 2, height: 1, ..a };
         if let Some(b) = &self.busy {
@@ -778,13 +843,128 @@ impl App {
             text(f, note, Span::styled(format!(" {}{m}", if *ok { "" } else { "Erreur : " }), bold()));
         }
         let foot = Rect { y: a.bottom() - 1, height: 1, ..a };
-        match (&self.pop, self.inside) {
-            (Some(Pop::Input { .. }), _) => keys(f, foot, &[("Entrée", "valider"), ("Ctrl+V", "coller"), ("Échap", "annuler")]),
-            (Some(Pop::Number { .. }), _) => keys(f, foot, &[("Échap", "cacher")]),
-            (_, true) => keys(f, foot, &[("Haut/Bas", "choisir"), ("Entrée", "valider"), ("Gauche", "menu"), ("Q", "fermer")]),
-            (_, false) => keys(f, foot, &[("Haut/Bas", "choisir"), ("Entrée", "ouvrir la page"), ("Q", "fermer")]),
+        match &self.pop {
+            Some(Pop::Input { .. }) => keys(f, foot, &[("Entrée", "valider"), ("Ctrl+V", "coller"), ("Échap", "annuler")]),
+            Some(Pop::Number { .. }) => keys(f, foot, &[("Échap", "cacher")]),
+            _ => keys(f, foot, &[("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("Échap", "retour"), ("Q", "fermer")]),
         }
         self.draw_pop(f);
+    }
+
+    /// Everything at a glance: this PC, the others, the traffic, and what can be done.
+    fn draw_dash(&mut self, f: &mut Frame, r: Rect) {
+        let items = self.items();
+        self.sel = self.sel.min(items.len().saturating_sub(1));
+        let low = (items.len() as u16 + 2).min(r.height / 3).max(4);
+        let traffic = if r.height >= 26 { 6 } else { 4 };
+        let top = r.height - low - traffic;
+        let half = r.width / 2;
+        let boxed = |f: &mut Frame, r: Rect, t: &str| {
+            let b = frame(t, false);
+            let i = b.inner(r);
+            f.render_widget(b, r);
+            Rect { x: i.x + 1, width: i.width.saturating_sub(2), ..i }
+        };
+        let put = |f: &mut Frame, r: Rect, y: &mut u16, l: Vec<Span<'static>>| {
+            if *y < r.bottom() {
+                text(f, Rect { y: *y, height: 1, ..r }, Line::from(l));
+                *y += 1;
+            }
+        };
+        let kv = |k: &str, v: String| vec![Span::styled(format!("{k:<10}"), st(DIM)), Span::styled(v, st(FG))];
+
+        // ---- this PC
+        let l = boxed(f, Rect { width: half, height: top, ..r }, &format!("CE PC : {}", host_name()));
+        let (mut y, w) = (l.y, l.width as usize);
+        match &self.s.server {
+            Some(s) => {
+                put(f, l, &mut y, vec![Span::styled(format!("{} ", dot(s.online)), bold()), Span::styled(cut(&s.message, w - 2), bold())]);
+                if !s.code.is_empty() {
+                    put(f, l, &mut y, kv("Code", if self.show { cut(&s.code, w - 10) } else { format!("{}{}", &s.code[..10], "*".repeat(12)) }));
+                }
+                put(f, l, &mut y, kv("Partage", format!("{}, depuis {}", s.cfg.roles(), human_time(now().saturating_sub(s.started)))));
+                put(f, l, &mut y, kv("Connectés", if s.clients.is_empty() { "personne".into() } else { cut(&s.clients.join(", "), w - 10) }));
+                if let Some(p) = s.pcs.first() {
+                    put(f, l, &mut y, load(p, w));
+                    for d in &p.shares {
+                        put(f, l, &mut y, disk(&d.name, d, w));
+                    }
+                }
+                for p in s.pcs.iter().skip(1) {
+                    put(f, l, &mut y, kv("Groupe", format!("{} : {}", p.name, p.roles())));
+                }
+            }
+            None => {
+                put(f, l, &mut y, vec![Span::styled("□ ", bold()), Span::styled("rien n'est partagé", bold())]);
+                y += 1;
+                put(f, l, &mut y, vec![Span::styled("Partage ce PC pour qu'un autre y accède :", st(DIM))]);
+                put(f, l, &mut y, vec![Span::styled("ses dossiers, son terminal, ou les deux.", st(DIM))]);
+            }
+        }
+
+        // ---- the others
+        let l = boxed(f, Rect { x: r.x + half, width: r.width - half, height: top, ..r }, "MES PC");
+        let (mut y, w) = (l.y, l.width as usize);
+        if self.s.agent.links.is_empty() {
+            put(f, l, &mut y, vec![Span::styled("□ ", bold()), Span::styled("aucun PC pour l'instant", bold())]);
+            y += 1;
+            put(f, l, &mut y, vec![Span::styled("Connecte-toi avec un code, ou récupère-le", st(DIM))]);
+            put(f, l, &mut y, vec![Span::styled("par le Wi-Fi.", st(DIM))]);
+        }
+        for k in self.s.agent.links.iter().filter(|k| k.on).chain(self.s.agent.links.iter().filter(|k| !k.on)) {
+            let state = if k.online { format!("{}, {} ms", k.route, k.ms) } else { k.message.clone() };
+            put(f, l, &mut y, vec![Span::styled(format!("{} {:<16} ", dot(k.online), cut(&k.name, 16)), bold()), Span::styled(cut(&state, w.saturating_sub(19)), st(MID))]);
+            for p in k.pcs.iter().filter(|_| k.online) {
+                if k.pcs.len() > 1 {
+                    put(f, l, &mut y, vec![Span::styled(format!("  {} : {}", p.name, p.roles()), st(MID))]);
+                }
+                put(f, l, &mut y, load(p, w));
+                for (i, d) in p.shares.iter().enumerate() {
+                    let letter = k.drives.iter().find(|x| x.pc == p.name && x.share == i).and_then(|x| x.letter);
+                    let name = match letter { Some(c) => format!("{c}: {}", d.name), None => d.name.clone() };
+                    put(f, l, &mut y, disk(&name, d, w));
+                }
+                if !p.terms.is_empty() {
+                    let t: Vec<String> = p.terms.iter().map(|t| t.title.clone()).collect();
+                    put(f, l, &mut y, kv("Terminaux", cut(&t.join(", "), w.saturating_sub(10))));
+                }
+            }
+        }
+
+        // ---- traffic, last minutes
+        let (rx, tx) = self.hist.back().copied().unwrap_or_default();
+        let peak = self.hist.iter().map(|h| h.0 + h.1).max().unwrap_or(0).max(10 * 1024);
+        let l = boxed(f, Rect { y: r.y + top, height: traffic, ..r }, &format!("TRAFIC   reçu {}/s   envoyé {}/s", human_bytes(rx), human_bytes(tx)));
+        let (gw, gh) = (l.width as usize, l.height as u64);
+        let from = self.hist.len().saturating_sub(gw);
+        for (i, h) in self.hist.iter().skip(from).enumerate() {
+            // Two levels per character cell.
+            let mut v = (h.0 + h.1) * gh * 2 / peak;
+            if v == 0 && h.0 + h.1 > 2048 {
+                v = 1;
+            }
+            let x = l.x + (gw - (self.hist.len() - from) + i) as u16;
+            for k in 0..gh {
+                let c = if v >= k * 2 + 2 { "█" } else if v == k * 2 + 1 { "▄" } else { continue };
+                f.buffer_mut()[(x, l.bottom() - 1 - k as u16)].set_symbol(c).set_fg(FG);
+            }
+        }
+
+        // ---- actions
+        let b = frame("QUE FAIRE ?", true);
+        let area = Rect { y: r.y + top + traffic, height: low, ..r };
+        let l = b.inner(area);
+        f.render_widget(b, area);
+        let w = l.width as usize;
+        let skip = (self.sel + 1).saturating_sub(l.height as usize);
+        for (i, x) in items.iter().enumerate().skip(skip).take(l.height as usize) {
+            let row = Rect { y: l.y + (i - skip) as u16, height: 1, ..l };
+            let on = i == self.sel;
+            let label = format!(" {:<38}", cut(&x.label, 37));
+            let detail = format!("{:<n$}", cut(&x.detail, w.saturating_sub(39)), n = w.saturating_sub(39));
+            text(f, row, Line::from(vec![Span::styled(label, if on { sel().add_modifier(Modifier::BOLD) } else { st(FG) }), Span::styled(detail, if on { sel() } else { st(DIM) })]));
+            self.hits.push((row, false, i));
+        }
     }
 
     fn draw_page(&mut self, f: &mut Frame, r: Rect) {
@@ -841,7 +1021,7 @@ impl App {
             if row.y >= r.bottom() {
                 break;
             }
-            let on = i == self.sel && self.inside;
+            let on = i == self.sel;
             let label = format!(" {:<lw$}", cut(&item.label, lw));
             let detail = cut(&item.detail, w.saturating_sub(lw + 1));
             let fill = " ".repeat(w.saturating_sub(label.chars().count() + detail.chars().count()));
@@ -903,6 +1083,36 @@ impl App {
     }
 }
 
+fn bar(part: f64, w: usize) -> String {
+    let n = (part.clamp(0.0, 1.0) * w as f64).round() as usize;
+    format!("{}{}", "█".repeat(n), "░".repeat(w - n))
+}
+
+/// "CPU ███░░ 34%   RAM ████░ 6.1 Go"
+fn load(p: &Pc, w: usize) -> Vec<Span<'static>> {
+    let g = (w.saturating_sub(34) / 2).clamp(4, 14);
+    let ram = if p.mem_total > 0 { p.mem_used as f64 / p.mem_total as f64 } else { 0.0 };
+    vec![
+        Span::styled("CPU ", st(DIM)),
+        Span::styled(bar(p.cpu as f64 / 100.0, g), st(MID)),
+        Span::styled(format!(" {:>3.0}%   ", p.cpu), st(FG)),
+        Span::styled("RAM ", st(DIM)),
+        Span::styled(bar(ram, g), st(MID)),
+        Span::styled(format!(" {}", human_bytes(p.mem_used)), st(FG)),
+    ]
+}
+
+/// "Z: mc ████░░░ 51 Go libres (max 50 Go)": how full it is for those who use it.
+fn disk(name: &str, d: &Share, w: usize) -> Vec<Span<'static>> {
+    let mut s = format!(" {} libres", human_bytes(d.free));
+    if d.limit > 0 {
+        s += &format!(" (max {})", human_bytes(d.limit));
+    }
+    let g = w.saturating_sub(15 + s.chars().count()).clamp(4, 22);
+    let full = if d.total > 0 { 1.0 - d.free as f64 / d.total as f64 } else { 0.0 };
+    vec![Span::styled(format!("{:<14} ", cut(name, 14)), st(FG)), Span::styled(bar(full, g), st(MID)), Span::styled(s, st(FG))]
+}
+
 fn spaced(n: &str) -> String {
     n.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ")
 }
@@ -954,36 +1164,43 @@ pub fn run(rt: &Handle, page: usize) -> Result<()> {
             tui.t.draw(|f| app.draw(f))?;
             (dirty, drawn) = (false, Instant::now());
         }
-        if event::poll(Duration::from_millis(40))? {
-            dirty = true;
+        if !event::poll(Duration::from_millis(40))? {
+            continue;
+        }
+        // Handle everything already typed before drawing: a slow console must never lag behind the keys.
+        while event::poll(Duration::ZERO)? {
             let quit = match event::read()? {
-                Event::Key(k) if k.kind != KeyEventKind::Release => app.key(k),
+                Event::Key(k) if k.kind != KeyEventKind::Release => {
+                    dirty = true;
+                    app.key(k)
+                }
                 Event::Paste(s) => {
                     if let Some(Pop::Input { input, .. }) = &mut app.pop {
                         input.insert(s.trim());
                     }
+                    dirty = true;
                     false
                 }
                 Event::Mouse(m) => match m.kind {
-                    MouseEventKind::Down(MouseButton::Left) => app.click(m.column, m.row),
-                    MouseEventKind::ScrollUp => {
-                        app.scroll += 3;
+                    MouseEventKind::Down(MouseButton::Left) => {
+                        dirty = true;
+                        app.click(m.column, m.row)
+                    }
+                    MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                        dirty = true;
+                        app.scroll = if m.kind == MouseEventKind::ScrollUp { app.scroll + 3 } else { app.scroll.saturating_sub(3) };
                         false
                     }
-                    MouseEventKind::ScrollDown => {
-                        app.scroll = app.scroll.saturating_sub(3);
-                        false
-                    }
-                    _ => {
-                        dirty = false;
-                        false
-                    }
+                    _ => false,
                 },
                 _ => false,
             };
             if quit {
                 poll.abort();
                 return Ok(());
+            }
+            if app.go.is_some() {
+                break;
             }
         }
     }
@@ -1040,8 +1257,7 @@ mod tests {
         a.cfg.shares = vec!["D:\\un\\dossier\\vraiment\\tres\\long\\pour\\tester\\la\\coupe".into(); 9];
         for (w, h) in [(120, 30), (80, 25), (60, 20), (40, 12), (20, 5), (200, 60)] {
             for p in [0, 1, 2, 4, 5] {
-                a.peek(p);
-                a.inside = true;
+                a.goto(p);
                 for _ in 0..a.items().len().max(1) {
                     let s = render(&mut a, w, h);
                     if w >= 40 && p != 4 {
@@ -1059,19 +1275,19 @@ mod tests {
     fn arrows_reach_everything() {
         let (_rt, mut a) = app();
         a.on(Msg::Snap(Box::new(sample())));
-        press(&mut a, KeyCode::Down);
-        press(&mut a, KeyCode::Down);
+        press(&mut a, KeyCode::Right);
+        press(&mut a, KeyCode::Right);
         assert_eq!(a.page, 2);
-        press(&mut a, KeyCode::Enter);
         let s = render(&mut a, 120, 30).join("\n");
         assert!(s.contains("WIN7") && s.contains("Z: mc") && s.contains("42 ms"), "{s}");
         press(&mut a, KeyCode::Enter);
         assert!(render(&mut a, 120, 30).join("\n").contains("Oublier ce PC"));
+        a.enter = None;
         press(&mut a, KeyCode::Enter);
         assert_eq!(a.go.as_deref(), Some("WIN7"));
         a.pop = None;
-        press(&mut a, KeyCode::Left);
-        assert!(press(&mut a, KeyCode::Esc), "Esc on the menu closes the panel");
+        assert!(!press(&mut a, KeyCode::Esc));
+        assert!(a.page == 0 && press(&mut a, KeyCode::Esc), "Esc on the dashboard closes the panel");
     }
 
     #[test]
@@ -1084,5 +1300,29 @@ mod tests {
         assert!(t.contains("WIN10 demande le code") && t.contains("4 8 2 1 9 3"), "{t}");
         press(&mut a, KeyCode::Enter);
         assert!(a.pop.is_some(), "a stray Enter must not send the code");
+    }
+
+    #[test]
+    fn dashboard_shows_the_state_and_survives_mashing() {
+        let (_rt, mut a) = app();
+        let mut s = sample();
+        s.agent.links[0].pcs[1].shares[0] = Share { name: "mc".into(), free: 30 << 30, total: 50 << 30, limit: 50 << 30, ..Default::default() };
+        a.on(Msg::Snap(Box::new(s)));
+        for i in 0..30u64 {
+            a.hist.push_back((i * 40_000, 5_000));
+        }
+        let t = render(&mut a, 110, 32).join("\n");
+        assert!(t.contains("MES PC") && t.contains("30.0 Go libres (max 50.0 Go)") && t.contains("TRAFIC") && t.contains("QUE FAIRE"), "{t}");
+        // Any keys, very fast, never crash nor start two jobs.
+        a.busy = Some("démarrage".into());
+        for i in 0..600 {
+            let k = [KeyCode::Enter, KeyCode::Down, KeyCode::Right, KeyCode::Up, KeyCode::Left, KeyCode::Tab, KeyCode::PageUp, KeyCode::Char('3')][i * 7 % 8];
+            if a.go.take().is_some() || k == KeyCode::Enter {
+                continue;
+            }
+            press(&mut a, k);
+            render(&mut a, 80 + (i % 40) as u16, 20 + (i % 15) as u16);
+        }
+        assert_eq!(a.busy.as_deref(), Some("démarrage"));
     }
 }

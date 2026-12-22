@@ -53,11 +53,19 @@ pub fn ws_wire<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ws: tokio_tun
 
 pub fn tcp_wire(s: TcpStream) -> Wire {
     let _ = s.set_nodelay(true);
+    io_wire(s)
+}
+
+pub fn io_wire<S: AsyncRead + AsyncWrite + Send + 'static>(s: S) -> Wire {
     let c = tokio_util::codec::LengthDelimitedCodec::builder().length_field_length(4).max_frame_length(1 << 20).new_codec();
     Box::pin(tokio_util::codec::Framed::new(s, c).map(|r| r.map(BytesMut::freeze)))
 }
 
 // ------------------------------------------------------------------ Noise
+
+/// Bytes moved by this process over encrypted links (shown on the dashboard).
+pub static RX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static TX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 pub struct NoiseStream {
     wire: Wire,
@@ -73,6 +81,7 @@ impl NoiseStream {
             let mut out = vec![0u8; self.wbuf.len() + 16];
             let n = self.t.write_message(&self.wbuf, &mut out).map_err(other)?;
             out.truncate(n);
+            TX.fetch_add(self.wbuf.len() as u64, std::sync::atomic::Ordering::Relaxed);
             self.wbuf.clear();
             self.wire.as_mut().start_send(out.into())?;
         }
@@ -95,6 +104,7 @@ impl futures_util::io::AsyncRead for NoiseStream {
                     let mut out = vec![0u8; m.len()];
                     let n = self.t.read_message(&m, &mut out).map_err(other)?;
                     out.truncate(n);
+                    RX.fetch_add(n as u64, std::sync::atomic::Ordering::Relaxed);
                     self.rbuf = out.into();
                 }
             }
@@ -153,6 +163,8 @@ pub async fn handshake_server(mut wire: Wire, key: &[u8; 32]) -> Result<(NoiseSt
     let m = tokio::time::timeout(wait, wire.next()).await?.context("fermé")??;
     let Ok(n) = hs.read_message(&m, &mut buf) else {
         let _ = wire.send(Bytes::from_static(DENY)).await;
+        // Closing at once could overtake the answer: the other side hangs up first.
+        let _ = tokio::time::timeout(Duration::from_secs(2), wire.next()).await;
         let _ = wire.close().await;
         bail!("code refusé");
     };
@@ -311,10 +323,15 @@ pub fn frames<R: AsyncRead + Send + Unpin + 'static>(mut r: R) -> mpsc::Receiver
 }
 
 /// One question, one JSON answer. `{"err": …}` becomes an error.
-pub async fn ask<S: Io>(mut s: S) -> Result<serde_json::Value> {
+pub async fn ask<S: Io>(s: S) -> Result<serde_json::Value> {
+    ask_for(s, 20).await
+}
+
+/// Same, for answers that take long.
+pub async fn ask_for<S: Io>(mut s: S, secs: u64) -> Result<serde_json::Value> {
     let mut l = String::new();
     let mut r = BufReader::new(&mut s);
-    tokio::time::timeout(Duration::from_secs(20), r.read_line(&mut l)).await.context("pas de réponse")??;
+    tokio::time::timeout(Duration::from_secs(secs), r.read_line(&mut l)).await.context("pas de réponse")??;
     if l.is_empty() {
         bail!("connexion fermée");
     }
@@ -364,35 +381,49 @@ pub async fn dial_ws(base: &str) -> Result<Wire> {
     Ok(ws_wire(ws))
 }
 
-/// Reach a server the fastest way: same local network if it is there, else its public address.
-/// Returns the stream and the route used.
-pub async fn dial(link: &Link, hello: &Hello) -> Result<(NoiseStream, &'static str)> {
-    if let Some(a) = link.base.strip_prefix("tcp://") {
-        let direct = async { dial_tcp(a.parse()?).await };
-        let w = match direct.await {
-            Ok(w) => w,
-            Err(e) => match crate::lan::find(&link.id()).await {
-                Some(a) => dial_tcp(a).await?,
-                None => return Err(e),
-            },
-        };
-        return Ok((handshake_client(w, &link.key, hello).await?, "réseau local"));
+/// How a connection reached the other PC.
+pub enum Route {
+    Lan,
+    Cloudflare,
+    P2p(iroh::endpoint::Connection),
+}
+impl Route {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Route::Lan => "réseau local",
+            Route::Cloudflare => "Internet, Cloudflare",
+            Route::P2p(c) => crate::p2p::path(c),
+        }
     }
+}
+
+/// Reach a server the fastest way: its local network address and its public one at the same time.
+pub async fn dial(link: &Link, hello: &Hello) -> Result<(NoiseStream, Route)> {
     let lan = async {
         let a = crate::lan::find(&link.id()).await?;
         handshake_client(dial_tcp(a).await.ok()?, &link.key, hello).await.ok()
     };
-    let net = async { handshake_client(dial_ws(&link.base).await?, &link.key, hello).await };
+    let net = async {
+        let (w, r) = if let Some(a) = link.base.strip_prefix("tcp://") {
+            (dial_tcp(a.parse()?).await?, Route::Lan)
+        } else if link.base.starts_with("iroh:") {
+            let (io, c) = crate::p2p::dial(&link.base).await?;
+            (io_wire(io), Route::P2p(c))
+        } else {
+            (dial_ws(&link.base).await?, Route::Cloudflare)
+        };
+        anyhow::Ok((handshake_client(w, &link.key, hello).await?, r))
+    };
     tokio::pin!(lan, net);
     tokio::select! {
         biased;
         l = &mut lan => match l {
-            Some(s) => Ok((s, "réseau local")),
-            None => Ok((net.await?, "Internet")),
+            Some(s) => Ok((s, Route::Lan)),
+            None => net.await,
         },
         n = &mut net => match n {
-            Ok(s) => Ok((s, "Internet")),
-            Err(e) => lan.await.map(|s| (s, "réseau local")).ok_or(e),
+            Ok(x) => Ok(x),
+            Err(e) => lan.await.map(|s| (s, Route::Lan)).ok_or(e),
         },
     }
 }

@@ -2,6 +2,7 @@
 
 use crate::common::*;
 use crate::pty::Session;
+use crate::quota::{Counted, Quota};
 use crate::transport::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
@@ -24,16 +25,18 @@ use tokio::sync::{oneshot, watch};
 pub struct Config {
     pub shares: Vec<String>,
     pub terminal: bool,
-    /// "internet" (Cloudflare tunnel), "lan", or "join" (member of another PC's group).
+    /// "internet" (direct, see p2p.rs), "cloudflare", "lan", or "join" (member of another PC's group).
     pub route: String,
     pub join: String,
     pub shell: Vec<String>,
     /// Started and not stopped by the user: comes back with the automatic start.
     pub active: bool,
+    /// Folder → most gigabytes others may add to it.
+    pub limits: BTreeMap<String, f64>,
 }
 impl Default for Config {
     fn default() -> Self {
-        Config { shares: vec![], terminal: true, route: "internet".into(), join: String::new(), shell: vec![], active: false }
+        Config { shares: vec![], terminal: true, route: "internet".into(), join: String::new(), shell: vec![], active: false, limits: Default::default() }
     }
 }
 impl Config {
@@ -42,6 +45,12 @@ impl Config {
     }
     pub fn save(&self) {
         save_json("server-config.json", self);
+    }
+    pub fn set_limit(&mut self, dir: &str, gb: f64) {
+        if gb > 0.0 { self.limits.insert(dir.into(), gb) } else { self.limits.remove(dir) };
+    }
+    pub fn limit(&self, dir: &str) -> u64 {
+        (self.limits.get(dir).copied().unwrap_or(0.0) * (1u64 << 30) as f64) as u64
     }
     pub fn roles(&self) -> &'static str {
         Pc { shares: self.shares.iter().map(|_| Share::default()).collect(), terminal: self.terminal, ..Default::default() }.roles()
@@ -58,6 +67,7 @@ pub struct Running {
 struct Disk {
     name: String,
     path: PathBuf,
+    quota: Arc<Quota>,
     dav: DavHandler,
 }
 
@@ -93,6 +103,8 @@ pub struct Server {
     load: Mutex<Load>,
     warm: tokio::sync::Mutex<VecDeque<(Instant, Child)>>,
     stop: watch::Sender<bool>,
+    /// Stopping only to start again: the public address must survive.
+    restarting: std::sync::atomic::AtomicBool,
 }
 
 fn log(lvl: &str, m: impl AsRef<str>) {
@@ -124,7 +136,7 @@ fn default_shell() -> Vec<String> {
     }
 }
 
-fn load_key() -> [u8; 32] {
+pub fn load_key() -> [u8; 32] {
     let p = state_dir().join("server.key");
     if let Ok(k) = std::fs::read_to_string(&p) {
         let v: Vec<u8> = (0..k.trim().len() / 2).filter_map(|i| u8::from_str_radix(k.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
@@ -174,21 +186,6 @@ impl Load {
     }
 }
 
-fn free_space(p: &Path) -> (u64, u64) {
-    #[cfg(windows)]
-    {
-        let w: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
-        let (mut free, mut total) = (0u64, 0u64);
-        unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
-        (free, total)
-    }
-    #[cfg(not(windows))]
-    {
-        let d = sysinfo::Disks::new_with_refreshed_list();
-        d.list().iter().filter(|d| p.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| (d.available_space(), d.total_space())).unwrap_or_default()
-    }
-}
-
 /// `rel` inside `root`, or an error. "x/D:evil" and "..\\x" must not get out: on Windows, pushing a
 /// component with a drive prefix replaces the whole path.
 fn within(root: &Path, rel: &str) -> Result<PathBuf> {
@@ -225,14 +222,24 @@ fn within(root: &Path, rel: &str) -> Result<PathBuf> {
 /// A shared folder that checks where every access really lands, links included. The check sits here,
 /// under the WebDAV handler, so no spelling of an address and no recursive copy can go around it.
 #[derive(Clone)]
-struct Inside {
+struct Guarded {
     root: PathBuf,
     fs: Box<LocalFs>,
+    /// Links leading outside are refused.
+    strict: bool,
+    quota: Arc<Quota>,
 }
 
-impl Inside {
+impl Guarded {
     fn check(&self, p: &DavPath) -> FsResult<()> {
+        if !self.strict {
+            return Ok(());
+        }
         within(&self.root, p.as_rel_ospath().to_str().ok_or(FsError::Forbidden)?).map(|_| ()).map_err(|_| FsError::Forbidden)
+    }
+
+    async fn size(&self, p: &DavPath) -> u64 {
+        DavFileSystem::metadata(&*self.fs, p).await.map_or(0, |m| if m.is_file() { m.len() } else { 0 })
     }
 }
 
@@ -248,19 +255,63 @@ macro_rules! checked {
     )*};
 }
 
-impl DavFileSystem for Inside {
+impl DavFileSystem for Guarded {
     checked! {
-        fn open(path; options: OpenOptions) -> Box<dyn DavFile>;
         fn read_dir(path; meta: ReadDirMeta) -> FsStream<Box<dyn DavDirEntry>>;
         fn metadata(path) -> Box<dyn DavMetaData>;
         fn symlink_metadata(path) -> Box<dyn DavMetaData>;
         fn create_dir(path) -> ();
         fn remove_dir(path) -> ();
-        fn remove_file(path) -> ();
         fn rename(from, to) -> ();
-        fn copy(from, to) -> ();
         fn set_modified(path; tm: std::time::SystemTime) -> ();
         fn set_created(path; tm: std::time::SystemTime) -> ();
+    }
+
+    fn open<'a>(&'a self, path: &'a DavPath, options: OpenOptions) -> FsFuture<'a, Box<dyn DavFile>> {
+        Box::pin(async move {
+            self.check(path)?;
+            if !options.write && !options.append {
+                return DavFileSystem::open(&*self.fs, path, options).await;
+            }
+            let old = self.size(path).await;
+            let kept = if options.truncate { 0 } else { old };
+            // Explorer announces the size: refuse at once rather than half-way through.
+            if options.size.is_some_and(|n| !self.quota.fits(n.saturating_sub(old))) {
+                return Err(FsError::InsufficientStorage);
+            }
+            let f = DavFileSystem::open(&*self.fs, path, options).await?;
+            self.quota.give(old - kept);
+            Ok(Counted::new(f, self.quota.clone(), kept))
+        })
+    }
+    fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.check(path)?;
+            let n = self.size(path).await;
+            DavFileSystem::remove_file(&*self.fs, path).await?;
+            self.quota.give(n);
+            Ok(())
+        })
+    }
+    fn copy<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            self.check(from)?;
+            self.check(to)?;
+            let (n, old) = (self.size(from).await, self.size(to).await);
+            if !self.quota.fits(n.saturating_sub(old)) {
+                return Err(FsError::InsufficientStorage);
+            }
+            DavFileSystem::copy(&*self.fs, from, to).await?;
+            self.quota.give(old);
+            self.quota.take(n);
+            self.quota.commit();
+            Ok(())
+        })
+    }
+    /// What Windows shows as the drive's size and free space.
+    fn get_quota(&'_ self) -> FsFuture<'_, (u64, Option<u64>)> {
+        let (used, total) = self.quota.space();
+        Box::pin(async move { Ok((used, Some(total))) })
     }
 }
 
@@ -290,10 +341,10 @@ impl Server {
             // name than the one checked. Windows ignores case by itself.)
             // With files only, nothing may lead out of the folder. (With the terminal shared too, a
             // command could go there anyway, and the owner's own links are useful.)
-            let dav = DavHandler::builder();
-            let dav = if cfg.terminal { dav.filesystem(fs) } else { dav.filesystem(Box::new(Inside { root: path.clone(), fs })) };
+            let quota = Quota::new(&path, cfg.limit(s));
+            let dav = DavHandler::builder().filesystem(Box::new(Guarded { root: path.clone(), fs, strict: !cfg.terminal, quota: quota.clone() }));
             let dav = dav.locksystem(FakeLs::new()).strip_prefix("/dav").build_handler();
-            disks.push(Disk { name: disk_name(&path, &disks), path, dav });
+            disks.push(Disk { name: disk_name(&path, &disks), path, quota, dav });
         }
         if disks.is_empty() && !cfg.terminal {
             bail!("rien à partager : choisis au moins un dossier ou le terminal");
@@ -316,6 +367,7 @@ impl Server {
             load: Default::default(),
             warm: Default::default(),
             stop: watch::channel(false).0,
+            restarting: Default::default(),
         }))
     }
 
@@ -356,8 +408,7 @@ impl Server {
                 .disks
                 .iter()
                 .map(|d| {
-                    let (free, total) = free_space(&d.path);
-                    Share { name: d.name.clone(), path: d.path.to_string_lossy().into(), free, total }
+                    Share { name: d.name.clone(), path: d.path.to_string_lossy().into(), free: d.quota.room(), total: d.quota.space().1, limit: d.quota.limit, used: d.quota.used() }
                 })
                 .collect(),
             terminal: self.cfg.terminal,
@@ -424,7 +475,7 @@ impl Server {
         let key = *self.key.lock();
         let (ns, hello) = match handshake_server(wire, &key).await {
             Ok(x) => x,
-            Err(e) if e.to_string() == "fermé" => return, // our own reachability check
+            Err(e) if e.to_string() == "fermé" || e.to_string().contains("without closing handshake") => return, // our own reachability check
             Err(e) => return log("WARN", format!("connexion refusée ({from}) : {e:#}")),
         };
         let mux = self.spawn_mux(ns, false, local);
@@ -529,11 +580,31 @@ impl Server {
                     message: msg,
                     cfg: self.cfg.clone(),
                     started: self.started,
-                    clients: self.muxes.lock().iter().map(|(n, _)| n.clone()).collect(),
+                    clients: self.muxes.lock().iter().filter(|(_, m)| !m.is_dead()).map(|(n, _)| n.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
                     pcs: std::iter::once(self.pc()).chain(self.nodes.lock().values().map(|n| n.pc.clone())).collect(),
                     pending: self.pending.lock().iter().map(|p| Ask { id: p.id, name: p.name.clone(), number: p.number.clone() }).collect(),
                     version: VERSION.into(),
+                    rx: RX.load(Relaxed),
+                    tx: TX.load(Relaxed),
                 })
+            }
+            "update" => {
+                // Only ever an official, newer release: `update` checks its fingerprint.
+                log("INFO", "mise à jour demandée à distance");
+                let r = tokio::task::spawn_blocking(|| match crate::update::check() {
+                    Ok(Some(r)) => crate::update::apply(&r).map(|_| r.version),
+                    Ok(None) => Err(anyhow!("ce PC a déjà la dernière version ({VERSION})")),
+                    Err(e) => Err(e),
+                })
+                .await?;
+                match r {
+                    Ok(v) => {
+                        log("OK", format!("version {v} installée, redémarrage"));
+                        crate::manage::spawn_background(&["restart"])?;
+                        json!({ "version": v })
+                    }
+                    Err(e) => json!({ "err": format!("{e:#}") }),
+                }
             }
             "rotate" => json!({"code": self.rotate()}),
             "decide" => {
@@ -541,6 +612,7 @@ impl Server {
                 json!({})
             }
             "stop" => {
+                self.restarting.store(h.cmd == "restart", Relaxed);
                 self.stop.send_replace(true);
                 json!({})
             }
@@ -831,6 +903,11 @@ impl Server {
             if let Some(d) = p.parent() {
                 tokio::fs::create_dir_all(d).await?;
             }
+            let quota = self.disks.iter().find(|d| p.starts_with(&d.path)).map(|d| d.quota.clone());
+            let old = p.metadata().map_or(0, |m| m.len());
+            if let Some(q) = quota.as_ref().filter(|q| !q.fits(h.id.saturating_sub(old))) {
+                bail!("{}", q.why());
+            }
             let part = p.with_file_name(format!("{name}.pclink-part"));
             let mut f = tokio::fs::File::create(&part).await.with_context(|| format!("{}", p.display()))?;
             let n = tokio::io::copy_buf(&mut tokio::io::BufReader::with_capacity(256 * 1024, (&mut s).take(h.id)), &mut f).await?;
@@ -843,6 +920,11 @@ impl Server {
             if let Err(e) = tokio::fs::rename(&part, &p).await {
                 let _ = tokio::fs::remove_file(&part).await;
                 return Err(e).with_context(|| format!("{}", p.display()));
+            }
+            if let Some(q) = quota {
+                q.give(old);
+                q.take(n);
+                q.commit();
             }
             log("OK", format!("reçu {} ({})", p.display(), human_bytes(n)));
             anyhow::Ok(p.display().to_string())
@@ -871,6 +953,8 @@ pub struct Status {
     pub pcs: Vec<Pc>,
     pub pending: Vec<Ask>,
     pub version: String,
+    pub rx: u64,
+    pub tx: u64,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
@@ -1040,6 +1124,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     tokio::spawn(crate::lan::responder(st.name.clone(), port, move || key_id(&s3.key.lock())));
     st.keep_warm();
 
+    let mut tunnel = None;
     match st.cfg.route.as_str() {
         "lan" => {
             let ip = lan_ip().unwrap_or("127.0.0.1".into());
@@ -1049,32 +1134,37 @@ pub async fn run(cfg: Config) -> Result<()> {
             let link = Link::decode(&st.cfg.join)?;
             tokio::spawn(join_loop(st.clone(), link));
         }
+        "cloudflare" => tunnel = Some(cloudflare(&st).await?),
         _ => {
-            // Cloudflare only ever sees this port, and only encrypted bytes go through it.
-            let ws = match crate::tunnel::kept_port() {
-                Some(p) => tokio::net::TcpListener::bind(("127.0.0.1", p)).await.ok(),
-                None => None,
-            };
-            let ws = match ws {
-                Some(l) => l,
-                None => tokio::net::TcpListener::bind("127.0.0.1:0").await?,
-            };
-            let wport = ws.local_addr()?.port();
-            let s4 = st.clone();
-            tokio::spawn(async move {
-                loop {
-                    let Ok((sock, _)) = ws.accept().await else { continue };
-                    let st = s4.clone();
+            st.state(None, "ouverture de la connexion");
+            match crate::p2p::listen().await {
+                Ok((ep, base)) => {
+                    // The code is known at once; the network needs about a second more.
+                    st.state(Some(base.clone()), "code prêt, connexion à Internet en cours");
+                    let (s4, ep2) = (st.clone(), ep.clone());
                     tokio::spawn(async move {
-                        let _ = sock.set_nodelay(true);
-                        if let Ok(Ok(w)) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(sock)).await {
-                            st.welcome(ws_wire(w), "Internet".into(), false).await;
+                        while let Some(i) = crate::p2p::accept(&ep2).await {
+                            let st = s4.clone();
+                            tokio::spawn(async move {
+                                if let Ok((io, _)) = i.await {
+                                    st.welcome(io_wire(io), "Internet".into(), false).await;
+                                }
+                            });
                         }
                     });
+                    let s5 = st.clone();
+                    tokio::spawn(async move {
+                        while !crate::p2p::online(&ep, 20).await {
+                            s5.state(Some(base.clone()), "code prêt, mais pas d'accès à Internet pour l'instant (le réseau local marche)");
+                        }
+                        s5.state(Some(base), "en ligne");
+                    });
                 }
-            });
-            let s5 = st.clone();
-            tokio::spawn(crate::tunnel::run(wport, move |b, m| s5.state(b, m)));
+                Err(e) => {
+                    log("WARN", format!("lien direct impossible ({e:#}), je passe par Cloudflare"));
+                    tunnel = Some(cloudflare(&st).await?);
+                }
+            }
         }
     }
     // Keep the code readable for `pclink code` and scripts on this PC.
@@ -1084,6 +1174,13 @@ pub async fn run(cfg: Config) -> Result<()> {
         _ = stop.wait_for(|s| *s) => {},
     }
     log("INFO", "serveur arrêté");
+    if let Some(t) = tunnel {
+        t.abort();
+        let _ = t.await; // an unfinished opening cleans up after itself
+        if !st.restarting.load(Relaxed) {
+            crate::tunnel::stop();
+        }
+    }
     for (_, m) in st.muxes.lock().drain(..) {
         m.close();
     }
@@ -1095,6 +1192,34 @@ pub async fn run(cfg: Config) -> Result<()> {
     Ok(())
 }
 
+/// Cloudflare route: it only ever sees this local port, and only encrypted bytes go through it.
+async fn cloudflare(st: &Arc<Server>) -> Result<tokio::task::JoinHandle<()>> {
+    let ws = match crate::tunnel::kept_port() {
+        Some(p) => tokio::net::TcpListener::bind(("127.0.0.1", p)).await.ok(),
+        None => None,
+    };
+    let ws = match ws {
+        Some(l) => l,
+        None => tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+    };
+    let wport = ws.local_addr()?.port();
+    let s4 = st.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = ws.accept().await else { continue };
+            let st = s4.clone();
+            tokio::spawn(async move {
+                let _ = sock.set_nodelay(true);
+                if let Ok(Ok(w)) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(sock)).await {
+                    st.welcome(ws_wire(w), "Internet".into(), false).await;
+                }
+            });
+        }
+    });
+    let s5 = st.clone();
+    Ok(tokio::spawn(crate::tunnel::run(wport, move |b, m| s5.state(b, m))))
+}
+
 /// Member of a group: stay connected to the main PC, which serves everything under its own code.
 async fn join_loop(st: Arc<Server>, link: Link) {
     let mut wait = 1;
@@ -1103,7 +1228,7 @@ async fn join_loop(st: Arc<Server>, link: Link) {
         match dial(&link, &Hello { node: true, name: st.name.clone() }).await {
             Ok((ns, route)) => {
                 let m = st.spawn_mux(ns, true, false);
-                st.state(None, format!("relié au groupe ({route})"));
+                st.state(None, format!("relié au groupe ({})", route.label()));
                 wait = 1;
                 m.closed().await;
                 st.state(None, "PC principal déconnecté, nouvel essai");

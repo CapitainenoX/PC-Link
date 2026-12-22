@@ -203,6 +203,12 @@ mod old {
         }
         fn flush(&mut self) -> io::Result<()> {
             let Some((a, z)) = self.dirty.take() else { return Ok(()) };
+            // Something scrolled the window (wheel, cursor): bring it back over what we draw.
+            let i = self.info()?;
+            if i.srWindow.Top != 0 || i.srWindow.Left != 0 {
+                let r = SMALL_RECT { Left: 0, Top: 0, Right: i.srWindow.Right - i.srWindow.Left, Bottom: i.srWindow.Bottom - i.srWindow.Top };
+                unsafe { SetConsoleWindowInfo(self.h, 1, &r) };
+            }
             // At most 40 rows at a time: Windows 7 refuses more than 64 KB per call.
             let mut y = a;
             while y <= z {
@@ -220,7 +226,6 @@ mod old {
     impl Backend for Console {
         type Error = io::Error;
         fn draw<'a, I: Iterator<Item = (u16, u16, &'a Cell)>>(&mut self, content: I) -> io::Result<()> {
-            self.fit()?;
             for (x, y, c) in content {
                 if x >= self.w || y >= self.rows {
                     continue;

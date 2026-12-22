@@ -124,7 +124,7 @@ pub async fn run(port: u16, state: impl Fn(Option<String>, String)) {
 }
 
 async fn once(port: u16, state: &impl Fn(Option<String>, String)) -> Result<()> {
-    let live = match Live::load().filter(|l| l.port == port) {
+    let live = match Live::load().filter(|l| l.port == port && !l.url.is_empty()) {
         Some(l) => l,
         None => {
             stop();
@@ -179,20 +179,33 @@ async fn open(port: u16, state: &impl Fn(Option<String>, String)) -> Result<Live
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x0800_0000 | 0x0000_0200); // no window, not stopped by our Ctrl+C
     }
-    let mut child = cmd.spawn().context("lancement de cloudflared")?;
+    // Killed on every way out of this function until the tunnel is recorded as usable.
+    struct Guard(std::process::Child, bool);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if !self.1 {
+                let _ = self.0.kill();
+                let _ = std::fs::remove_file(common::state_dir().join("tunnel.json"));
+            }
+        }
+    }
+    let mut child = Guard(cmd.spawn().context("lancement de cloudflared")?, false);
+    // Recorded at once, so that it can be stopped even if PC-Link is killed while it opens.
+    let mut l = Live { pid: child.0.id(), port, url: String::new() };
+    common::write_private(&common::state_dir().join("tunnel.json"), serde_json::to_vec(&l)?)?;
     let t = Instant::now();
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let text = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
         let url = text.lines().find_map(extract_url);
         if let Some(url) = url.filter(|_| text.contains("Registered tunnel connection")) {
-            let l = Live { pid: child.id(), port, url };
-            common::save_json("tunnel.json", &l);
+            l.url = url;
+            common::write_private(&common::state_dir().join("tunnel.json"), serde_json::to_vec(&l)?)?;
+            child.1 = true;
             return Ok(l);
         }
-        let gone = child.try_wait()?.is_some();
+        let gone = child.0.try_wait()?.is_some();
         if gone || t.elapsed() > Duration::from_secs(90) {
-            let _ = child.kill();
             let why: String = text.lines().rev().find(|l| l.contains("\"error\"")).unwrap_or("").chars().take(300).collect();
             bail!("Cloudflare n'a pas ouvert le tunnel {why}");
         }

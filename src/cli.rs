@@ -73,17 +73,26 @@ pub async fn exec(code: &str, pc: &str, h: Head, timeout: u64) -> Result<i32> {
 pub async fn upload(code: &str, pc: &str, local: &str, remote: &str) -> Result<String> {
     let mut f = tokio::fs::File::open(local).await.with_context(|| local.to_string())?;
     let n = f.metadata().await?.len();
-    let mut s = stream(code, pc, Head { op: "put".into(), cwd: remote.into(), id: n, ..Default::default() }).await?;
-    let mut b = vec![0; 256 * 1024];
-    loop {
-        let k = f.read(&mut b).await?;
-        if k == 0 {
-            break;
+    let s = stream(code, pc, Head { op: "put".into(), cwd: remote.into(), id: n, ..Default::default() }).await?;
+    let (mut rd, mut wr) = tokio::io::split(s);
+    let send = async {
+        let mut b = vec![0; 256 * 1024];
+        loop {
+            let k = f.read(&mut b).await?;
+            if k == 0 {
+                break;
+            }
+            wr.write_all(&b[..k]).await?;
         }
-        s.write_all(&b[..k]).await?;
-    }
-    s.flush().await?;
-    let v: serde_json::Value = serde_json::from_str(&read_line(&mut s).await?)?;
+        wr.flush().await?;
+        std::future::pending::<Result<()>>().await // the answer decides
+    };
+    // A refusal (no room, bad path) comes before the end: stop sending then.
+    let answer = tokio::select! {
+        a = read_line(&mut rd) => a?,
+        e = send => { e?; unreachable!() }
+    };
+    let v: serde_json::Value = serde_json::from_str(&answer)?;
     if let Some(e) = v["err"].as_str() {
         bail!("{e}");
     }

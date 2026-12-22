@@ -207,10 +207,10 @@ impl Agent {
                     let m = Mux::new(ns, true, |_| {});
                     {
                         let mut i = c.info.lock();
-                        i.route = route.into();
-                        i.message = format!("en ligne ({route})");
+                        i.route = route.label().into();
+                        i.message = format!("en ligne ({})", i.route);
                     }
-                    self.watch(&c, &m).await;
+                    self.watch(&c, &m, &route).await;
                     c.mux.send_replace(None);
                     c.info.lock().online = false;
                     if *c.stop.borrow() {
@@ -236,7 +236,7 @@ impl Agent {
         }
     }
 
-    async fn watch(self: &Arc<Self>, c: &Arc<Conn>, m: &Mux) {
+    async fn watch(self: &Arc<Self>, c: &Arc<Conn>, m: &Mux, route: &Route) {
         let mut fails = 0;
         let mut first = true;
         while !m.is_dead() {
@@ -249,6 +249,8 @@ impl Agent {
                         let mut i = c.info.lock();
                         i.ms = t.elapsed().as_millis() as u64;
                         i.online = true;
+                        i.route = route.label().into(); // a relayed link may have become direct
+                        i.message = format!("en ligne ({})", i.route);
                         if let Some(p) = pcs.first() {
                             i.name = p.name.clone();
                         }
@@ -352,7 +354,7 @@ impl Agent {
                 }
             }
         }
-        State { links, up: proxy::UP.load(Relaxed), down: proxy::DOWN.load(Relaxed) }
+        State { links, up: TX.load(Relaxed), down: RX.load(Relaxed) }
     }
 
     /// Which PC a request is for: named, else the drive it was typed on, else the first with a terminal.
@@ -413,6 +415,57 @@ impl Agent {
         bail!("{}", if m.is_empty() { "aucun PC connecté ne partage son terminal".into() } else { m.join(" / ") })
     }
 
+    /// Update PC-Link on another PC. Its code stays valid: only its program is replaced, then restarted.
+    async fn update(self: &Arc<Self>, name: &str) -> Result<String> {
+        let (c, pc) = {
+            let conns = self.conns.lock().clone();
+            conns.into_iter().find_map(|c| {
+                let p = c.info.lock().pcs.iter().find(|p| p.name.eq_ignore_ascii_case(name)).cloned()?;
+                Some((c, p))
+            }).with_context(|| format!("{name} n'est pas connecté"))?
+        };
+        let m = c.mux(20).await?;
+        if !crate::update::newer("0.3.0", &pc.version) {
+            let s = m.open(&Head { to: pc.name.clone(), op: "update".into(), ..Default::default() }).await?;
+            let v = ask_for(s, 700).await?;
+            return Ok(format!("{} passe en version {} : il revient dans quelques secondes", pc.name, v["version"].as_str().unwrap_or("?")));
+        }
+        // Versions before 0.3 cannot do it themselves: drive their program through a command.
+        if !pc.terminal {
+            bail!("{} a une ancienne version et ne partage pas son terminal : mets-le à jour sur place cette fois-ci", pc.name);
+        }
+        let script = r#"$h=$env:PCLINK_HOME;if(!$h){$h="$env:USERPROFILE\.pclink"}
+$j=[IO.File]::ReadAllText("$h\server.json")
+$id=[regex]::Match($j,'"pid":\s*(\d+)').Groups[1].Value
+$p=(Get-Process -Id $id).Path
+& $p update
+if($LASTEXITCODE){exit $LASTEXITCODE}
+& $p next-code
+& $p restart-soon"#;
+        let mut s = m.open(&Head { to: pc.name.clone(), op: "exec".into(), cmd: script.into(), ..Default::default() }).await?;
+        let mut out = String::new();
+        let _code = loop {
+            match tokio::time::timeout(Duration::from_secs(700), read_frame(&mut s)).await?? {
+                (T_OUT | T_ERR, d) => out += &String::from_utf8_lossy(&d),
+                (T_EXIT, d) => break i32::from_le_bytes(d.try_into().unwrap_or_default()),
+                (T_FAIL, d) => bail!("{}", String::from_utf8_lossy(&d)),
+                _ => {}
+            }
+        };
+        let new = out.split_whitespace().find(|w| w.starts_with("pcl2_")).map(str::to_string);
+        // The new code is the proof: old versions report an error for harmless warnings.
+        log(if new.is_some() { "OK" } else { "WARN" }, format!("mise à jour de {} : {}", pc.name, out.replace(new.as_deref().unwrap_or("\0"), "(code)").trim()));
+        if new.is_none() {
+            bail!("mise à jour de {} impossible : {}", pc.name, out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("sans réponse").trim());
+        }
+        // Same secret, but reached another way from now on.
+        let new = new.filter(|n| n != "pcl2_inchange");
+        if new.is_some() && pc.name.eq_ignore_ascii_case(&c.info.lock().name.clone()) {
+            self.add(&new.unwrap(), &pc.name, c.want_drives)?;
+        }
+        Ok(format!("{} est mis à jour : il revient dans quelques secondes", pc.name))
+    }
+
     async fn serve(self: Arc<Self>, s: TcpStream, token: String) -> Result<()> {
         let _ = s.set_nodelay(true);
         let mut s = BufReader::new(s);
@@ -450,6 +503,7 @@ impl Agent {
                 save_json("pcs.json", &v);
                 Ok(json!({}))
             }
+            "update" => self.update(&r.pc).await.map(|m| json!({ "message": m })),
             "stop" => {
                 self.stop.send_replace(true);
                 Ok(json!({}))
@@ -513,7 +567,8 @@ async fn door(mut r: Req) -> Result<BufReader<TcpStream>> {
 
 /// One request to the running agent.
 pub async fn call(r: Req) -> Result<Value> {
-    ask(door(r).await?).await
+    let secs = if r.op == "update" { 720 } else { 20 };
+    ask_for(door(r).await?, secs).await
 }
 
 /// The agent's state, without starting it (saved PCs are listed as disconnected).

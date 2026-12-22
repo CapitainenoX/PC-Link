@@ -11,8 +11,10 @@ mod console;
 mod lan;
 mod manage;
 mod mount;
+mod p2p;
 mod proxy;
 mod pty;
+mod quota;
 mod server;
 mod transport;
 mod tunnel;
@@ -61,12 +63,15 @@ SE CONNECTER
 PARTAGER CE PC
   pclink share [DOSSIER...]       partage le terminal et ces dossiers, puis affiche le code
       --files        fichiers seulement       --terminal     terminal seulement
+      --cloudflare   passer par Cloudflare (secours)
+      --max GO       place maximum que les autres peuvent utiliser par dossier
       --lan          réseau local seulement   --join CODE    ajouter ce PC au groupe d'un autre
   pclink code [--new] [--file]    afficher le code / le changer / le mettre dans un TXT (Bureau)
   pclink stop                     arrêter le partage
 
 PC-LINK
-  pclink install | uninstall      pclink update               pclink autostart on|off
+  pclink install | uninstall      pclink autostart on|off
+  pclink update [PC]              met à jour ce PC, ou un PC connecté (son code ne change pas)
   pclink setup                    pclink logs [N]             pclink version
 
   PCLINK_CODE=... ou --code CODE : utiliser un code sans l'enregistrer.
@@ -157,7 +162,7 @@ fn command_line(v: &[String]) -> String {
     v.iter().map(|a| if a.is_empty() || (a.contains(char::is_whitespace) && !a.contains('"')) { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ")
 }
 
-const VALUED: [&str; 6] = ["pc", "host", "code", "cwd", "timeout", "join"];
+const VALUED: [&str; 7] = ["max", "pc", "host", "code", "cwd", "timeout", "join"];
 
 fn exec(rt: &tokio::runtime::Runtime, args: &[String]) -> Result<i32> {
     let o = Opts::parse(args, &VALUED, true)?;
@@ -286,6 +291,20 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             mount::setup()?;
             println!("Windows est optimisé");
         }
+        "next-code" => println!("{}", manage::next_code()?),
+        "restart-soon" => manage::spawn_background(&["restart"])?,
+        "restart" => rt.block_on(manage::restart())?,
+        "update" if !rest.is_empty() => {
+            let o = Opts::parse(rest, &VALUED, false)?;
+            let pc = if o.has("pc") { o.get("pc") } else { o.rest.first().cloned().unwrap_or_default() };
+            eprintln!("mise à jour de {pc}… (1 à 2 minutes)");
+            let v = rt.block_on(async {
+                agent::ensure().await?;
+                cli::terminals("").await?; // waits until the PCs are connected
+                agent::call(agent::Req { op: "update".into(), pc: pc.clone(), ..Default::default() }).await
+            })?;
+            println!("{}", v["message"].as_str().unwrap_or(""));
+        }
         "update" => match update::check()? {
             Some(r) => {
                 println!("{}", update::apply(&r)?);
@@ -413,7 +432,13 @@ async fn share(o: &Opts) -> Result<i32> {
         }
         c.shares = dirs;
         c.terminal = !o.has("files");
-        c.route = if o.has("join") { "join" } else if o.has("lan") { "lan" } else { "internet" }.into();
+        if o.has("max") {
+            let gb: f64 = o.get("max").trim_end_matches(|c: char| c.is_alphabetic() || c == ' ').replace(',', ".").parse().ok().filter(|g| *g >= 0.0).context("--max attend un nombre de Go")?;
+            for d in &c.shares.clone() {
+                c.set_limit(d, gb);
+            }
+        }
+        c.route = if o.has("join") { "join" } else if o.has("lan") { "lan" } else if o.has("cloudflare") { "cloudflare" } else { "internet" }.into();
         c.join = o.get("join");
         if o.has("join") {
             Link::decode(&c.join)?;

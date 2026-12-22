@@ -29,8 +29,8 @@ pub fn spawn_background(args: &[&str]) -> Result<()> {
 /// Start (or restart) sharing in the background with this configuration.
 pub async fn start_server(mut cfg: Config) -> Result<Status> {
     server::Server::new(cfg.clone())?; // refuses bad folders before stopping anything
-    halt().await;
-    if cfg.route != "internet" {
+    halt("restart").await;
+    if cfg.route != "cloudflare" {
         crate::tunnel::stop();
     }
     cfg.active = true;
@@ -47,14 +47,14 @@ pub async fn start_server(mut cfg: Config) -> Result<Status> {
 
 /// Stop sharing for good, public address included.
 pub async fn stop_server() -> bool {
-    let was = halt().await;
+    let was = halt("").await;
     crate::tunnel::stop();
     was
 }
 
-async fn halt() -> bool {
+async fn halt(why: &str) -> bool {
     let Some(r) = load_json::<Running>("server.json") else { return false };
-    if server::local(Head { op: "stop".into(), ..Default::default() }).await.is_err() {
+    if server::local(Head { op: "stop".into(), cmd: why.into(), ..Default::default() }).await.is_err() {
         let _ = std::fs::remove_file(state_dir().join("server.json"));
         return false;
     }
@@ -79,6 +79,24 @@ pub async fn refresh_agent() {
         tokio::time::sleep(Duration::from_millis(800)).await;
         let _ = ensure().await;
     }
+}
+
+/// Code this PC will have once its sharing runs with this version (for a remote update).
+pub fn next_code() -> Result<String> {
+    let c = Config::load().context("aucun partage sur ce PC")?;
+    Ok(match c.route.as_str() {
+        "internet" => Link { base: crate::p2p::base(), key: server::load_key() }.encode(),
+        _ => "pcl2_".to_string() + "inchange",
+    })
+}
+
+/// Restart sharing with the program now on disk; the caller gets a second to finish its answer.
+pub async fn restart() -> Result<()> {
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let c = Config::load().context("aucun partage sur ce PC")?;
+    start_server(c).await?;
+    refresh_agent().await;
+    Ok(())
 }
 
 /// At logon: bring back what was running (sharing, connected PCs).

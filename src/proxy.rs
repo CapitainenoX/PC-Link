@@ -13,7 +13,6 @@ use std::{
     collections::HashMap,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -24,10 +23,6 @@ pub type Open = Arc<dyn Fn() -> BoxFuture<'static, Result<MuxStream>> + Send + S
 
 const LIST_TTL: Duration = Duration::from_secs(3);
 const JUNK: [&str; 6] = ["desktop.ini", "thumbs.db", "autorun.inf", "folder.jpg", "folder.gif", "albumartsmall.jpg"];
-
-/// Bytes moved by every drive (shown in the panel).
-pub static UP: AtomicU64 = AtomicU64::new(0);
-pub static DOWN: AtomicU64 = AtomicU64::new(0);
 
 pub struct Proxy {
     prefix: String, // "/<secret>"
@@ -114,10 +109,10 @@ async fn handle(px: Arc<Proxy>, req: Request<Incoming>) -> Result<Response<Body>
 
     let mut rb = Request::builder().method(method.clone()).uri(format!("/dav{rest}{}", req.uri().query().map(|q| format!("?{q}")).unwrap_or_default())).header("host", "pclink");
     let depth = req.headers().get("depth").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let len: Option<u64> = req.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
     for (k, v) in req.headers() {
         match k.as_str() {
             "host" | "connection" | "keep-alive" | "transfer-encoding" | "te" | "upgrade" => {}
+            "content-length" if m == "PROPFIND" => {} // set again from the body really sent
             "destination" => {
                 // http://127.0.0.1:PORT/<secret>/x → http://pclink/dav/x
                 let d = v.to_str().unwrap_or("");
@@ -138,9 +133,14 @@ async fn handle(px: Arc<Proxy>, req: Request<Incoming>) -> Result<Response<Body>
             }
         }
         cache_key = Some(key);
-        full(b)
+        // Windows asks for "everything", which by the standard leaves the disk space out: ask for it too.
+        if b.is_empty() && rest.trim_matches('/').is_empty() {
+            rb = rb.header("content-type", "application/xml");
+            full(r#"<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:allprop/><D:include><D:quota-available-bytes/><D:quota-used-bytes/></D:include></D:propfind>"#)
+        } else {
+            full(b)
+        }
     } else {
-        UP.fetch_add(len.unwrap_or(0), Relaxed);
         req.into_body().map_err(std::io::Error::other).boxed()
     };
 
@@ -162,7 +162,7 @@ async fn handle(px: Arc<Proxy>, req: Request<Incoming>) -> Result<Response<Body>
     if xml {
         // Links come back as /dav/…; the mounted disk lives at /<secret>/…
         let data = r.into_body().collect().await?.to_bytes();
-        DOWN.fetch_add(data.len() as u64, Relaxed);
+        let data = with_space(data);
         let fixed = Bytes::from(replace_all(&data, b">/dav", px.prefix.as_bytes()));
         if let (Some(k), StatusCode::MULTI_STATUS) = (cache_key, status) {
             let mut c = px.cache.lock();
@@ -174,13 +174,21 @@ async fn handle(px: Arc<Proxy>, req: Request<Incoming>) -> Result<Response<Body>
     let stream = r.into_body().into_data_stream().map(move |c| {
         // Holding `tx` keeps the one-shot connection open until the body is fully read.
         let _ = &tx;
-        c.map(|b| {
-            DOWN.fetch_add(b.len() as u64, Relaxed);
-            Frame::data(b)
-        })
-        .map_err(std::io::Error::other)
+        c.map(Frame::data).map_err(std::io::Error::other)
     });
     Ok(out.body(BodyExt::boxed(StreamBody::new(stream)))?)
+}
+
+/// Windows only reads the space of a drive from two property names of its own. Without them it
+/// shows the size of the local C: drive instead.
+fn with_space(data: Bytes) -> Bytes {
+    let Ok(s) = std::str::from_utf8(&data) else { return data };
+    let num = |tag: &str| -> Option<u64> {
+        let i = s.find(&format!("<D:{tag}>"))? + tag.len() + 4;
+        s[i..i + s[i..].find('<')?].parse().ok()
+    };
+    let (Some(free), Some(used)) = (num("quota-available-bytes"), num("quota-used-bytes")) else { return data };
+    s.replacen("<D:quota-available-bytes>", &format!("<D:availablespace>{free}</D:availablespace><D:totalspace>{}</D:totalspace><D:quota-available-bytes>", free + used), 1).into()
 }
 
 fn multistatus(data: Bytes) -> Response<Body> {
