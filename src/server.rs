@@ -715,12 +715,19 @@ impl Server {
     // -------------------------------------------------------------- files
 
     async fn dav(self: Arc<Self>, h: Head, s: MuxStream) -> Result<()> {
-        let dav = self.disks.get(h.share.unwrap_or(0)).context("disque inconnu")?.dav.clone();
+        let disk = self.disks.get(h.share.unwrap_or(0)).context("disque inconnu")?;
+        let (dav, root) = (disk.dav.clone(), disk.path.clone());
+        // With files only, links leading out of the folder are refused, as for `get`/`put`.
+        let strict = !self.cfg.terminal;
         let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-            let dav = dav.clone();
+            let (dav, root) = (dav.clone(), root.clone());
             async move {
                 let to = req.headers().get("destination").map(|d| d.to_str().unwrap_or(":").trim_start_matches("http://pclink").to_string());
-                if cfg!(windows) && (sneaky(req.uri().path()) || to.is_some_and(|t| sneaky(&t))) {
+                let bad = |p: &str| {
+                    let rel = percent_encoding::percent_decode_str(p.strip_prefix("/dav").unwrap_or(p)).decode_utf8_lossy().to_string();
+                    (cfg!(windows) && sneaky(p)) || (strict && within(&root, &rel).is_err())
+                };
+                if bad(req.uri().path()) || to.is_some_and(|t| bad(&t)) {
                     let mut r = hyper::Response::new(dav_server::body::Body::from("chemin refusé"));
                     *r.status_mut() = hyper::StatusCode::FORBIDDEN;
                     return Ok(r);
@@ -765,10 +772,11 @@ impl Server {
     async fn put(self: Arc<Self>, h: Head, mut s: MuxStream) -> Result<()> {
         let r = async {
             let p = self.file(&h)?;
+            let name = p.file_name().filter(|_| !p.is_dir()).with_context(|| format!("{} est un dossier : donne aussi un nom de fichier", p.display()))?.to_string_lossy().to_string();
             if let Some(d) = p.parent() {
                 tokio::fs::create_dir_all(d).await?;
             }
-            let part = PathBuf::from(format!("{}.pclink-part", p.display()));
+            let part = p.with_file_name(format!("{name}.pclink-part"));
             let mut f = tokio::fs::File::create(&part).await.with_context(|| format!("{}", p.display()))?;
             let n = tokio::io::copy_buf(&mut tokio::io::BufReader::with_capacity(256 * 1024, (&mut s).take(h.id)), &mut f).await?;
             f.flush().await?;
@@ -777,7 +785,10 @@ impl Server {
                 let _ = tokio::fs::remove_file(&part).await;
                 bail!("copie interrompue");
             }
-            tokio::fs::rename(&part, &p).await.with_context(|| format!("{}", p.display()))?;
+            if let Err(e) = tokio::fs::rename(&part, &p).await {
+                let _ = tokio::fs::remove_file(&part).await;
+                return Err(e).with_context(|| format!("{}", p.display()));
+            }
             log("OK", format!("reçu {} ({})", p.display(), human_bytes(n)));
             anyhow::Ok(p.display().to_string())
         }

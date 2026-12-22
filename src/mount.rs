@@ -128,7 +128,7 @@ pub fn open_explorer(letter: char) {
 #[cfg(windows)]
 pub fn setup() -> Result<()> {
     let script = r#"
-$exe='__EXE__'
+$exe=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('__EXE__'))
 $p='HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters'
 Set-ItemProperty $p FileSizeLimitInBytes 0xFFFFFFFF -Type DWord
 Set-ItemProperty $p FileAttributesLimitInBytes 50000000 -Type DWord
@@ -140,9 +140,9 @@ netsh advfirewall firewall add rule name=PC-Link dir=in action=allow "program=$e
 "#;
     // Handed over inline: a script file could be swapped by another program before it runs as admin.
     use base64::Engine;
-    let exe = std::env::current_exe()?.to_string_lossy().replace('\'', "''");
-    let utf16: Vec<u8> = script.replace("__EXE__", &exe).encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
-    let arg = format!("-NoProfile -EncodedCommand {}", base64::engine::general_purpose::STANDARD.encode(utf16));
+    // The path is data in it, never code: PowerShell also accepts curly quotes as string ends.
+    let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>());
+    let arg = format!("-NoProfile -EncodedCommand {}", b64(&script.replace("__EXE__", &b64(&std::env::current_exe()?.to_string_lossy()))));
     let st = quiet(Command::new("powershell.exe").args(["-NoProfile", "-Command", &format!("Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '{arg}'")])).status()?;
     if !st.success() {
         bail!("élévation refusée");
