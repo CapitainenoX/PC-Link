@@ -26,14 +26,7 @@ pub fn nz(v: u16) -> core::num::NonZeroU16 {
     core::num::NonZeroU16::new(v.max(1)).unwrap()
 }
 
-/// Console without VT support (Windows 7, 8, early 10): only the 16 basic colours can be shown.
-fn legacy() -> bool {
-    static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    #[cfg(windows)]
-    return *L.get_or_init(|| !crossterm::ansi_support::supports_ansi());
-    #[cfg(not(windows))]
-    *L.get_or_init(|| false)
-}
+use super::screen::legacy;
 
 const BASE: [Color; 16] = [
     Color::Black, Color::Red, Color::Green, Color::Yellow, Color::Blue, Color::Magenta, Color::Cyan, Color::Gray,

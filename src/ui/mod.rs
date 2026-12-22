@@ -2,6 +2,7 @@
 //! Consolas / Lucida Console, so it looks the same in the old console of Windows 7 and 10.
 
 pub mod panel;
+pub mod screen;
 pub mod shell;
 pub mod term;
 
@@ -188,22 +189,34 @@ pub fn paste() -> Option<String> {
 }
 
 pub struct Tui {
-    pub t: ratatui::DefaultTerminal,
+    pub t: ratatui::Terminal<screen::Screen>,
+    size: ratatui::layout::Size,
 }
 impl Tui {
     pub fn enter() -> anyhow::Result<Self> {
-        let t = ratatui::try_init()?;
-        // Separate calls: the old Windows console supports the mouse but not bracketed paste.
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle("PC-Link"));
+        // Leave the console usable, and a trace in the log, if something unexpected happens.
+        std::panic::set_hook(Box::new(|i| {
+            screen::Screen::close();
+            crate::common::log("client", "WARN", &format!("arrêt inattendu : {i}"));
+            eprintln!("PC-Link s'est arrêté : {i}");
+        }));
+        let t = ratatui::Terminal::new(screen::Screen::open()?)?;
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
-        Ok(Tui { t })
+        let size = t.size()?;
+        Ok(Tui { t, size })
+    }
+    /// New size, once, when the window changed. (Resize events are off by one or missing on Windows.)
+    pub fn resized(&mut self) -> Option<ratatui::layout::Size> {
+        let s = self.t.size().ok()?;
+        (s != self.size).then(|| {
+            self.size = s;
+            s
+        })
     }
 }
 impl Drop for Tui {
     fn drop(&mut self) {
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
-        ratatui::restore();
+        screen::Screen::close();
     }
 }

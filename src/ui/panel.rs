@@ -937,6 +937,7 @@ pub fn run(rt: &Handle, page: usize) -> Result<()> {
             dirty = true;
         }
         // Redraw only when something changed: the old Windows console is slow, and idle must cost nothing.
+        dirty |= tui.resized().is_some();
         if dirty || (app.note.is_some() && drawn.elapsed() > Duration::from_secs(3)) {
             tui.t.draw(|f| app.draw(f))?;
             (dirty, drawn) = (false, Instant::now());

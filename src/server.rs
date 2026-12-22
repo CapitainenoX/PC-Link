@@ -942,7 +942,7 @@ fn piped(c: &mut Command) -> &mut Command {
 /// (No double quotes in it: it travels as one -Command argument.)
 const WARM: &str = r"
 $ProgressPreference='SilentlyContinue'
-$__u=New-Object Text.UTF8Encoding $false
+$__u=New-Object System.Text.UTF8Encoding $false
 try{[Console]::OutputEncoding=$__u;[Console]::InputEncoding=$__u}catch{};$OutputEncoding=$__u
 Get-ChildItem -LiteralPath $env:SystemRoot -Filter win.ini|Out-String|Out-Null
 $__l=[Console]::In.ReadLine();if(!$__l){exit 0}

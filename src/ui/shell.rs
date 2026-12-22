@@ -388,6 +388,10 @@ pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
             app.on(e);
             dirty = true;
         }
+        if let Some(s) = tui.resized() {
+            app.resize(s.width, s.height.saturating_sub(2));
+            dirty = true;
+        }
         if dirty || drawn.elapsed() > Duration::from_secs(1) {
             tui.t.draw(|f| app.draw(f))?;
             (dirty, drawn) = (false, Instant::now());
@@ -425,7 +429,6 @@ pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
                     }
                     _ => {}
                 },
-                Event::Resize(w, h) => app.resize(w, h.saturating_sub(2)),
                 _ => {}
             }
         }

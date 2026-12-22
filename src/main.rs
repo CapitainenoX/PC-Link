@@ -84,11 +84,26 @@ fn main() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("pclink : {e:#}");
+            common::log("client", "WARN", &format!("{e:#}"));
+            hold_window();
             255
         }
     };
     rt.shutdown_background();
     std::process::exit(code);
+}
+
+/// Opened by double-click: keep the window open long enough to read the error.
+fn hold_window() {
+    #[cfg(windows)]
+    {
+        let mut p = [0u32; 2];
+        let alone = unsafe { windows_sys::Win32::System::Console::GetConsoleProcessList(p.as_mut_ptr(), 2) } == 1;
+        if alone && std::io::stdin().is_terminal() {
+            eprintln!("\nEntrée pour fermer.");
+            let _ = std::io::stdin().read_line(&mut String::new());
+        }
+    }
 }
 
 /// Options before the first plain word; the rest is left exactly as typed.
