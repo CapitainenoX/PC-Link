@@ -1,134 +1,130 @@
 # PC-Link
 
-Use a remote computer as if it were a drive plugged in next to you: a drive letter
-in Explorer and in your IDE, plus terminals running **on** the remote machine. It
-works from anywhere through a Cloudflare tunnel, with no port to open, no VPN and no
-account.
+Use your other computers as if they were plugged into this one: their folders become drives,
+their terminals open here, and any command can run there. From anywhere, end-to-end encrypted.
+
+One `pclink.exe` for Windows 7, 10 and 11 (64-bit). No admin rights, no account, no port to open.
+
+## Start
+
+1. Open `pclink.exe`: the panel appears. Arrow keys + Enter, or the mouse.
+2. **On the PC to share**: *Partager ce PC* → *Démarrer* → *Copier le code*.
+3. **On your PC**: *Me connecter avec un code* → paste. Its disks appear as drives (`Z:`, `Y:`…).
+
+You can close the window on both sides: sharing and connections keep running in the background.
+
+*Installer PC-Link sur ce PC* adds the Start menu entry and the `pclink` command everywhere.
+
+### Get a code over the Wi-Fi, without copying anything
+
+The shared PC and yours are on the same network: *PC du réseau* → pick the PC. Both screens show
+the same number; press Enter on the shared PC. The code arrives on yours, already copied, ready to
+use or to send to a friend. (`pclink find`, `pclink find NAME` do the same from a terminal.)
+
+Windows asks once whether PC-Link may use the network: accept, or the PC stays invisible.
+
+## Commands
 
 ```
- your PC                                        remote PC
- ┌───────────────────────┐   HTTPS/WSS     ┌────────────────────────┐
- │ Z:\  (WebDAV mount)   │ ──► Cloudflare ─►│ pclink serve D:\dev    │
- │ pclink connect <code> │    quick tunnel  │  files · PTY · exec    │
- └───────────────────────┘                  └────────────────────────┘
+pclink                          the panel
+pclink terminal [PC]            tabs of terminals running on the remote PCs
+pclink cargo build              run a command there: live output, real exit code
+pclink connect CODE             connect and mount the drives, then return
+pclink share D:\dev E:\         share the terminal and these folders, print the code
+pclink put FILE [DEST]          pclink get FILE [DEST]
+pclink status [--json]          pclink logs          pclink help
 ```
 
-One Rust binary (`pclink.exe`, ~6 MB). Client side needs nothing else; the server needs
-`cloudflared`, which it downloads by itself if it is missing.
+### Terminals that were already open
 
-## Use
+A window someone else opened on the shared PC, such as a Minecraft server started from `D:\mc`,
+shows up as a tab (`»`) as long as a program in it runs **inside a shared folder**. You see its
+screen live and can type in it; other windows of that PC stay private. If the PC shares only its
+terminal, with no folder, every console window is listed. Windows started as administrator cannot be
+read unless PC-Link runs as administrator there.
 
-**On the remote PC**
-```powershell
-pclink serve D:\dev
 ```
-The screen shows a long code (`pcl1_…`). Press **C** to copy it. The code changes on
-every start; **R** revokes it immediately.
-
-**On your PC**
-```powershell
-pclink connect pcl1_xxxxxxxx…
-```
-→ the drive (e.g. `Z:`) appears in Explorer, and the workspace opens with terminals
-running on the remote PC.
-
-| Key | Action |
-|---|---|
-| F2 / `+` | new remote terminal |
-| F3 / F4, click | switch tabs |
-| F5 | open the drive in Explorer |
-| F6 | show or hide the side panel |
-| F8 | kill the terminal (on the server) |
-| Shift+PgUp/PgDn, mouse wheel | scroll back through history |
-| F10 | quit (unmounts; **remote terminals keep running**) |
-
-Double-clicking `pclink.exe` opens a two-choice menu (share / connect).
-
-## Shared, persistent terminals
-
-Terminals live on the server:
-- they survive a disconnect. A Minecraft server started in a tab keeps running; you
-  find it again on the next `connect`;
-- every connected client sees the same tabs, live (`◉2` = two people watching);
-- a client that joins gets the screen history back (512 KB).
-
-```powershell
-pclink sessions          # list the terminals on the server
-pclink shell 3           # join terminal #3 in the current console
-pclink kill 3
-```
-On the server machine itself these commands work without a code (they read
-`~/.pclink/server-code.txt`).
-
-## For AI agents
-
-```powershell
-pclink exec -- cargo build --release      # runs ON the remote PC, real exit code
-cd Z:\mon-projet\src ; pclink exec -- ls  # runs in D:\dev\mon-projet\src on the remote side
-echo data | pclink exec -- 'Get-Content -'   # stdin is forwarded
-```
-- stdout and stderr are kept separate and streamed live; the exit code is the remote one;
-- when the local working dir is on the mounted drive, the remote working dir follows it;
-- the agent edits files on `Z:` and builds/runs with `pclink exec`. Heavy work (compiling, servers) runs on the remote CPU.
-
-Without an active session: `--code <code>` or the `PCLINK_CODE` variable.
-
-## Example: Minecraft server on the remote PC
-```powershell
-pclink connect <code>
-# in a terminal tab (F2):
-mkdir mc; cd mc
-curl.exe -Lo server.jar <paper url>
-java -Xmx4G -jar server.jar nogui     # keeps running after F10
-```
-Plugins and config are edited straight on `Z:\mc\`.
-
-## Recommended Windows setup (once, as admin)
-```powershell
-pclink setup
-```
-It lifts the Windows WebDAV client limits: files over 50 MB, large directory listings,
-and the long timeout. Without it everything works, but Windows refuses files over 50 MB
-on the drive (the terminal and `exec` are not affected).
-
-## Options
-```
-pclink serve [DIR] --no-tunnel (local test) --lan (local network) --port N --shell "bash" --headless
-pclink connect <CODE> --drive Z --no-mount --headless
-pclink status | disconnect | version
+pclink terminals                w4242  PC-A  Minecraft server
+pclink screen w4242             its screen, as text
+pclink type w4242 say hello     type a line, then show the screen
 ```
 
-## How it works / performance
-- **Server**: axum (Tokio) + WebDAV (`dav-server`) + ConPTY/PTY (`portable-pty`), with
-  an `exec` WebSocket. It listens only on `127.0.0.1`; the Cloudflare tunnel is the only way in.
-- **Client**: a local WebDAV gateway (`127.0.0.1`, random path) that Windows mounts
-  without any driver. It keeps pooled HTTP/2 connections to Cloudflare, caches directory
-  listings for 3 s (cleared on every write), drops Explorer junk lookups (`desktop.ini`,
-  `thumbs.db`…), and splits uploads over 64 MB into 16 MB pieces (the Cloudflare limit
-  is 100 MB per request).
-- Terminal output is merged into large frames, so there are fewer round trips.
-- DNS: a fresh quick-tunnel name takes about a minute to propagate. The server shows the
-  code only once the name resolves, and the client falls back to DNS-over-HTTPS (1.1.1.1)
-  when the local cache is stale.
+### Scripts and AI agents
+
+- Works the same from PowerShell and CMD. Quote a whole PowerShell line: `pclink "ls | select -First 3"`.
+- `pclink exec [--pc NAME] [--cmd] [--cwd DIR] [--timeout S] -- command` when options are needed.
+- stdout, stderr and stdin are separate; the exit code is the command's own. `255` = PC-Link could
+  not run it, `124` = timeout. Interrupting `pclink` stops the remote command and its children.
+- A program left running in the background does not block the call.
+- From a mounted drive (`Z:\project`), commands run in that same folder on the remote PC.
+- `PCLINK_CODE=…` or `--code` uses a code once, without saving it.
+
+### Claude Code in auto mode
+
+Auto mode blocks what it takes for an unknown machine; it has no way to know the remote PC is yours.
+Tell it once, instead of turning permissions off:
+
+1. `pclink ai --settings` (or *Réglages* → *Claude Code : mode auto*, which copies it).
+2. Paste it into `%USERPROFILE%\.claude\settings.json`, merging with what is already there. It must
+   be this file: auto mode ignores `autoMode` in a project's settings.
+3. Check with `claude auto-mode config`, then start a new session.
+
+Commands that only look (`status`, `terminals`, `screen`, `logs`) then run without a check. The rest
+is still judged, on its real text: PC-Link never encodes or wraps a command. Deletions and stops on
+the remote PC keep asking you. `pclink ai` prints a short guide to give to any agent.
+
+## Several PCs under one code
+
+```
+PC A   pclink share --terminal                     prints CODE
+PC B   pclink share D:\mc E:\backup --files --join CODE
+You    pclink connect CODE                         A's terminal + B's two disks
+```
+
+B reaches A by itself, so it needs neither its own code nor a tunnel. Members follow when A changes
+its code. In the panel: *Accès* → *groupe d'un autre PC*. Separate codes work side by side too.
 
 ## Security
-- The code holds a random 256-bit key and the tunnel URL. **Code = full access**
-  (shell included): treat it like a password. R on the server = new key.
-- The key is checked in constant time on every request; TLS comes from Cloudflare.
-- The server never listens on the network (except `--lan`, which you choose).
 
-## Limits (honest)
-- Quick tunnels (`trycloudflare.com`) carry no SLA and the URL changes on every start.
-  For a fixed address, use a named Cloudflare tunnel pointed at the local port shown by
-  `--no-tunnel`.
-- The Windows WebDAV redirector stays slower than a local disk on thousands of small
-  files. For a large `npm install` or `cargo build`, run it remotely (`pclink exec` or a
-  terminal): that is what this tool is for.
-- Automatic mounting is Windows only. On macOS and Linux the WebDAV URL is printed
-  (Finder or davfs2 can mount it); terminals and `exec` work everywhere.
+- Every connection is encrypted between the two PCs with Noise (`NNpsk0`, X25519,
+  ChaCha20-Poly1305), with new keys each time. The secret in the code is never sent: Cloudflare and
+  the Wi-Fi only carry unreadable bytes, and a recorded session cannot be decrypted later.
+- **The code is the key**: whoever has it gets everything the PC shares. *Changer le code* refuses
+  the old one at once and cuts its connections.
+- In a group, traffic for PC B goes through PC A, which can read it.
+- Handing over a code on the local network needs a human at the shared PC, and the number on both
+  screens exposes anyone sitting in between.
+- Files only (`--files`): no command can run, and paths cannot leave the shared folders.
+
+## Windows 7
+
+- Same exe. Terminals use the embedded winpty, because Windows 7 has no ConPTY.
+- Current `cloudflared` builds need Windows 10, so PC-Link fetches 2023.10.0 there, the last one
+  built with a compatible Go. It is old: if Cloudflare stops accepting it, use `--join` (the
+  Windows 7 PC connects out to a newer one) or `--lan`; neither needs cloudflared.
+- PowerShell is version 2 unless updated. `--cmd` uses CMD instead.
+
+## Good to know
+
+- On the same network, PC-Link connects directly instead of going through the Internet.
+- A quick Cloudflare tunnel gets a new address each time sharing restarts, so the code changes too.
+  The key does not: PCs on the same network find each other anyway. *Démarrage automatique* brings
+  sharing and connections back at logon.
+- Files over 50 MB on a drive need *Optimiser Windows* once (admin), a limit of Windows itself.
+  `pclink put` / `get` have no limit.
+- Thousands of small files are slower on a drive than on a local disk: build on the remote PC.
+- Drives are Windows only; terminals and commands also build for Linux and macOS.
+
+## Updates
+
+The panel checks GitHub releases every six hours and offers the new version; `pclink update` does it
+from a terminal. A download that does not match its published SHA-256 is refused.
 
 ## Build
-```powershell
-cargo build --release     # target\release\pclink.exe
+
+```
+build.bat        Windows 7/10/11 exe in dist\pclink.exe (needs: rustup component add rust-src)
 cargo test
 ```
+
+State, keys and logs live in `%USERPROFILE%\.pclink`. winpty is MIT, see `assets/WINPTY-LICENSE.txt`.

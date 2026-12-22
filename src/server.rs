@@ -1,627 +1,1073 @@
-//! Remote side: WebDAV file access, PTY terminals and command exec, all behind one
-//! bearer key, served on localhost and exposed to the world by a Cloudflare tunnel.
+//! The PC being shared: files (WebDAV), persistent terminals, commands, and the PCs that joined it.
 
-use crate::common::{self, Info, TAG_STDERR, TAG_STDOUT};
-use anyhow::Result;
-use axum::{
-    Router,
-    body::Body,
-    extract::{Query, Request, State, ws::{Message, WebSocket, WebSocketUpgrade}},
-    http::{HeaderMap, StatusCode},
-    middleware::{self, Next},
-    response::{IntoResponse, Response},
-    routing::{get, put},
-};
+use crate::common::*;
+use crate::pty::Session;
+use crate::transport::*;
+use anyhow::{Context, Result, anyhow, bail};
+use bytes::Bytes;
 use dav_server::{DavHandler, fakels::FakeLs, localfs::LocalFs};
-use futures_util::{SinkExt, StreamExt};
 use parking_lot::Mutex;
-use serde::Deserialize;
-use std::{
-    collections::{HashMap, VecDeque},
-    path::{Component, Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
-    },
-    time::Instant,
-};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, VecDeque};
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{Child, Command};
+use tokio::sync::{oneshot, watch};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Lvl {
-    Info,
-    Ok,
-    Warn,
-    Write,
-}
-
-pub struct ServerState {
-    pub key: Mutex<String>,
-    pub root: PathBuf,
+/// What this PC shares; kept in `server-config.json` so a restart needs no argument.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub shares: Vec<String>,
+    pub terminal: bool,
+    /// "internet" (Cloudflare tunnel), "lan", or "join" (member of another PC's group).
+    pub route: String,
+    pub join: String,
     pub shell: Vec<String>,
-    dav: DavHandler,
-    pub bytes_in: AtomicU64,
-    pub bytes_out: AtomicU64,
-    pub requests: AtomicU64,
-    pub sessions: AtomicUsize,
-    pub log: Mutex<VecDeque<(Instant, Lvl, String)>>,
-    pub clients: Mutex<HashMap<String, Instant>>,
-    sys: Mutex<sysinfo::System>,
-    next_id: AtomicU64,
-    pub ptys: Mutex<HashMap<u64, Arc<PtySession>>>,
+    /// Started and not stopped by the user: comes back with the automatic start.
+    pub active: bool,
+}
+impl Default for Config {
+    fn default() -> Self {
+        Config { shares: vec![], terminal: true, route: "internet".into(), join: String::new(), shell: vec![], active: false }
+    }
+}
+impl Config {
+    pub fn load() -> Option<Self> {
+        load_json("server-config.json")
+    }
+    pub fn save(&self) {
+        save_json("server-config.json", self);
+    }
+    pub fn roles(&self) -> &'static str {
+        Pc { shares: self.shares.iter().map(|_| Share::default()).collect(), terminal: self.terminal, ..Default::default() }.roles()
+    }
 }
 
-impl ServerState {
-    pub fn new(root: PathBuf, key: String, shell: Vec<String>) -> Arc<Self> {
-        let dav = DavHandler::builder()
-            .filesystem(LocalFs::new(&root, false, cfg!(windows), false))
-            .locksystem(FakeLs::new())
-            .strip_prefix("/dav")
-            .build_handler();
-        Arc::new(Self {
-            key: Mutex::new(key),
-            root,
-            shell,
-            dav,
-            bytes_in: AtomicU64::new(0),
-            bytes_out: AtomicU64::new(0),
-            requests: AtomicU64::new(0),
-            sessions: AtomicUsize::new(0),
-            log: Mutex::new(VecDeque::with_capacity(256)),
-            clients: Mutex::new(HashMap::new()),
-            sys: Mutex::new(sysinfo::System::new()),
-            next_id: AtomicU64::new(1),
-            ptys: Mutex::new(HashMap::new()),
-        })
-    }
+/// Where the running server can be reached from this PC.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Running {
+    pub pid: u32,
+    pub port: u16,
+}
 
-    pub fn log(&self, lvl: Lvl, msg: impl Into<String>) {
-        let mut l = self.log.lock();
-        if l.len() >= 200 {
-            l.pop_front();
-        }
-        l.push_back((Instant::now(), lvl, msg.into()));
-    }
+struct Disk {
+    name: String,
+    path: PathBuf,
+    dav: DavHandler,
+}
 
-    pub fn active_clients(&self) -> usize {
-        let mut c = self.clients.lock();
-        c.retain(|_, t| t.elapsed().as_secs() < 30);
-        c.len()
-    }
+/// Who is on the other end of a connection.
+#[derive(Clone, Copy, PartialEq)]
+enum From {
+    /// The panel or the commands of this very PC.
+    Local,
+    /// The main PC of the group this one joined.
+    Hub,
+    Remote,
+}
 
-    /// Resolve a client-supplied relative path inside the served root; refuses escapes.
-    fn resolve(&self, rel: &str) -> Option<PathBuf> {
-        let rel = rel.replace('\\', "/");
-        let mut out = self.root.clone();
-        for c in Path::new(rel.trim_start_matches('/')).components() {
-            match c {
-                Component::Normal(p) => out.push(p),
-                Component::CurDir => {}
-                _ => return None,
-            }
-        }
-        Some(out)
-    }
+struct Node {
+    mux: Mux,
+    pc: Pc,
+}
 
-    pub fn info(&self) -> Info {
-        let mut sys = self.sys.lock();
-        sys.refresh_memory();
-        sys.refresh_cpu_usage();
-        let disks = sysinfo::Disks::new_with_refreshed_list();
-        let root = self.root.canonicalize().unwrap_or(self.root.clone());
-        let root_s = strip_verbatim(&root);
-        let disk = disks
-            .list()
-            .iter()
-            .filter(|d| {
-                let mp = d.mount_point().to_string_lossy().to_lowercase();
-                root_s.to_lowercase().starts_with(&mp)
-            })
-            .max_by_key(|d| d.mount_point().as_os_str().len());
-        Info {
-            host: sysinfo::System::host_name().unwrap_or_else(|| "?".into()),
-            os: sysinfo::System::long_os_version().unwrap_or_else(|| std::env::consts::OS.into()),
-            root: root_s,
-            version: common::VERSION.into(),
-            cpu: sys.global_cpu_usage(),
-            cores: sys.cpus().len(),
-            mem_used: sys.used_memory(),
-            mem_total: sys.total_memory(),
-            disk_free: disk.map(|d| d.available_space()).unwrap_or(0),
-            disk_total: disk.map(|d| d.total_space()).unwrap_or(0),
-            sessions: self.sessions.load(Relaxed),
-        }
-    }
+struct Pending {
+    id: u64,
+    name: String,
+    number: String,
+    reply: oneshot::Sender<bool>,
+}
+
+pub struct Server {
+    pub cfg: Config,
+    name: String,
+    key: Mutex<[u8; 32]>,
+    disks: Vec<Disk>,
+    shell: Vec<String>,
+    /// Public address once known, and what is happening meanwhile.
+    pub base: watch::Sender<(Option<String>, String)>,
+    muxes: Mutex<Vec<(String, Mux)>>,
+    nodes: Mutex<BTreeMap<String, Node>>,
+    terms: Mutex<BTreeMap<u64, Arc<Session>>>,
+    /// Consoles already open on this PC, refreshed at most every 1.5 s.
+    windows: Mutex<Option<(Instant, Vec<(u32, String)>)>>,
+    pending: Mutex<Vec<Pending>>,
+    panel_seen: Mutex<Option<Instant>>,
+    next: AtomicU64,
+    started: u64,
+    load: Mutex<Load>,
+    warm: tokio::sync::Mutex<VecDeque<(Instant, Child)>>,
+    /// Group this PC belongs to (its code can change while connected).
+    hub: Mutex<Option<Link>>,
+    stop: watch::Sender<bool>,
+}
+
+fn log(lvl: &str, m: impl AsRef<str>) {
+    crate::common::log("serveur", lvl, m.as_ref());
 }
 
 pub fn strip_verbatim(p: &Path) -> String {
     let s = p.to_string_lossy().to_string();
-    s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
-}
-
-/// Shell used for interactive terminals.
-pub fn default_shell() -> Vec<String> {
-    if cfg!(windows) {
-        let pwsh = which("pwsh.exe").is_some();
-        vec![if pwsh { "pwsh.exe" } else { "powershell.exe" }.into(), "-NoLogo".into()]
-    } else {
-        let sh = std::env::var("SHELL").ok().filter(|s| Path::new(s).exists());
-        vec![sh.unwrap_or_else(|| if Path::new("/bin/bash").exists() { "/bin/bash".into() } else { "/bin/sh".into() })]
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
     }
+    s.strip_prefix(r"\\?\").map(str::to_string).unwrap_or(s)
 }
 
 pub fn which(exe: &str) -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join(exe)).find(|f| f.is_file()))
 }
 
-pub fn router(state: Arc<ServerState>) -> Router {
-    Router::new()
-        .route("/api/ping", get(|| async { "pong" }))
-        .route("/api/info", get(info))
-        .route("/api/pty", get(pty_ws))
-        .route("/api/sessions", get(sessions))
-        .route("/api/sessions/{id}", axum::routing::delete(kill_session))
-        .route("/api/exec", get(exec_ws))
-        .route("/api/upload", put(upload))
-        .fallback(dav)
-        .layer(middleware::from_fn_with_state(state.clone(), auth))
-        .with_state(state)
+fn powershell() -> &'static str {
+    static P: std::sync::OnceLock<&str> = std::sync::OnceLock::new();
+    P.get_or_init(|| if which("pwsh.exe").is_some() { "pwsh.exe" } else { "powershell.exe" })
 }
 
-async fn auth(State(st): State<Arc<ServerState>>, req: Request, next: Next) -> Response {
-    let ok = {
-        let key = st.key.lock();
-        common::check_auth(req.headers().get("authorization").and_then(|v| v.to_str().ok()), &key)
-    };
-    if !ok {
-        return (StatusCode::UNAUTHORIZED, "unauthorized").into_response();
+fn default_shell() -> Vec<String> {
+    if cfg!(windows) {
+        vec![powershell().into(), "-NoLogo".into(), "-ExecutionPolicy".into(), "Bypass".into()]
+    } else {
+        vec![std::env::var("SHELL").ok().filter(|s| Path::new(s).exists()).unwrap_or("/bin/sh".into())]
     }
-    let who = req
-        .headers()
-        .get("cf-connecting-ip")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("local")
-        .to_string();
-    st.clients.lock().insert(who, Instant::now());
-    st.requests.fetch_add(1, Relaxed);
-    if let Some(n) = content_len(req.headers()) {
-        st.bytes_in.fetch_add(n, Relaxed);
-    }
-    let res = next.run(req).await;
-    if let Some(n) = content_len(res.headers()) {
-        st.bytes_out.fetch_add(n, Relaxed);
-    }
-    res
 }
 
-fn content_len(h: &HeaderMap) -> Option<u64> {
-    h.get("content-length")?.to_str().ok()?.parse().ok()
-}
-
-async fn info(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
-    let st2 = st.clone();
-    let i = tokio::task::spawn_blocking(move || st2.info()).await.unwrap_or_default();
-    axum::Json(i)
-}
-
-async fn dav(State(st): State<Arc<ServerState>>, req: Request) -> Response {
-    let path = req.uri().path();
-    if !(path == "/dav" || path.starts_with("/dav/")) {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    let m = req.method().as_str();
-    if matches!(m, "PUT" | "DELETE" | "MOVE" | "COPY" | "MKCOL") {
-        let p = percent_encoding::percent_decode_str(&path[4..]).decode_utf8_lossy().to_string();
-        st.log(Lvl::Write, format!("{m:<6} {p}"));
-    }
-    let res = st.dav.handle(req).await;
-    res.map(Body::new)
-}
-
-#[derive(Deserialize)]
-struct UploadQ {
-    path: String,
-    offset: u64,
-    #[serde(default)]
-    done: u8,
-}
-
-/// Chunked upload for files bigger than the edge's per-request body limit.
-/// Chunks land in `<file>.pclink-part`, renamed over the target on the last one.
-async fn upload(State(st): State<Arc<ServerState>>, Query(q): Query<UploadQ>, body: Body) -> Response {
-    let Some(target) = st.resolve(&q.path) else { return StatusCode::BAD_REQUEST.into_response() };
-    let part = PathBuf::from(format!("{}.pclink-part", target.display()));
-    let r: Result<()> = async {
-        let mut f = tokio::fs::OpenOptions::new().create(true).write(true).truncate(q.offset == 0).open(&part).await?;
-        f.seek(std::io::SeekFrom::Start(q.offset)).await?;
-        let mut s = body.into_data_stream();
-        while let Some(c) = s.next().await {
-            let c = c?;
-            st.bytes_in.fetch_add(c.len() as u64, Relaxed);
-            f.write_all(&c).await?;
+fn load_key() -> [u8; 32] {
+    let p = state_dir().join("server.key");
+    if let Ok(k) = std::fs::read_to_string(&p) {
+        let v: Vec<u8> = (0..k.trim().len() / 2).filter_map(|i| u8::from_str_radix(k.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
+        if let Ok(k) = v.try_into() {
+            return k;
         }
-        f.flush().await?;
-        drop(f);
-        if q.done == 1 {
-            tokio::fs::rename(&part, &target).await?;
-            st.log(Lvl::Write, format!("PUT    /{} (gros fichier)", q.path.trim_start_matches('/')));
+    }
+    let k = random();
+    let _ = write_private(&p, hex(&k));
+    k
+}
+
+/// CPU and memory use. Plain system calls: performance counters take seconds to open.
+#[derive(Default)]
+struct Load {
+    last: (u64, u64),
+    cpu: f32,
+    #[cfg(not(windows))]
+    sys: sysinfo::System,
+}
+impl Load {
+    #[cfg(windows)]
+    fn read(&mut self) -> (f32, u64, u64) {
+        use windows_sys::Win32::{Foundation::FILETIME, System::SystemInformation::*, System::Threading::GetSystemTimes};
+        unsafe {
+            let (mut i, mut k, mut u): (FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
+            GetSystemTimes(&mut i, &mut k, &mut u);
+            let n = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
+            let (idle, all) = (n(i), n(k) + n(u)); // kernel time includes idle time
+            let (di, da) = (idle - self.last.0.min(idle), all - self.last.1.min(all));
+            if da > 1_000_000 {
+                self.cpu = 100.0 * (1.0 - di as f32 / da as f32);
+                self.last = (idle, all);
+            }
+            let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+            GlobalMemoryStatusEx(&mut m);
+            (self.cpu, m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys)
         }
-        Ok(())
     }
-    .await;
-    match r {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
-        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    #[cfg(not(windows))]
+    fn read(&mut self) -> (f32, u64, u64) {
+        self.sys.refresh_memory();
+        self.sys.refresh_cpu_usage();
+        self.cpu = self.sys.global_cpu_usage();
+        (self.cpu, self.sys.used_memory(), self.sys.total_memory())
     }
 }
 
-// ---------------------------------------------------------------- PTY (persistent, shared)
-//
-// Terminals live on the server, not in the socket: they survive disconnects (a game
-// server keeps running), every client attached to one sees the same screen, and any
-// client can list and join them. Output is fanned out with a broadcast channel; the
-// last 512 KB are kept so a client joining late gets the screen back.
-
-const HIST_MAX: usize = 512 * 1024;
-
-pub struct PtySession {
-    pub id: u64,
-    pub title: String,
-    pub created: Instant,
-    pub viewers: AtomicUsize,
-    done: std::sync::atomic::AtomicBool,
-    input: std::sync::mpsc::Sender<Vec<u8>>,
-    master: Mutex<Box<dyn portable_pty::MasterPty + Send>>,
-    child: Mutex<Box<dyn portable_pty::Child + Send + Sync>>,
-    hist: Mutex<VecDeque<u8>>,
-    out: tokio::sync::broadcast::Sender<bytes::Bytes>, // empty Bytes = session ended
-    pub size: Mutex<(u16, u16)>,
+fn free_space(p: &Path) -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        let w: Vec<u16> = p.to_string_lossy().encode_utf16().chain([0]).collect();
+        let (mut free, mut total) = (0u64, 0u64);
+        unsafe { windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut total, std::ptr::null_mut()) };
+        (free, total)
+    }
+    #[cfg(not(windows))]
+    {
+        let d = sysinfo::Disks::new_with_refreshed_list();
+        d.list().iter().filter(|d| p.starts_with(d.mount_point())).max_by_key(|d| d.mount_point().as_os_str().len()).map(|d| (d.available_space(), d.total_space())).unwrap_or_default()
+    }
 }
 
-impl PtySession {
-    /// End of the terminal: tell every viewer once and forget it.
-    fn finish(&self, st: &ServerState) {
-        if self.done.swap(true, Relaxed) {
-            return;
+/// "D:\dev\mc" → "mc", "E:\" → "E", unique within the PC.
+fn disk_name(p: &Path, used: &[Disk]) -> String {
+    let base: String = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().chars().filter(|c| c.is_alphanumeric()).collect());
+    let base = if base.is_empty() { "disque".to_string() } else { base };
+    (1..).map(|i| if i == 1 { base.clone() } else { format!("{base}-{i}") }).find(|n| !used.iter().any(|d| d.name.eq_ignore_ascii_case(n))).unwrap()
+}
+
+impl Server {
+    pub fn new(cfg: Config) -> Result<Arc<Server>> {
+        let mut disks: Vec<Disk> = vec![];
+        for s in &cfg.shares {
+            let path = PathBuf::from(strip_verbatim(&Path::new(s).canonicalize().with_context(|| format!("dossier introuvable : {s}"))?));
+            if !path.is_dir() {
+                bail!("ce n'est pas un dossier : {s}");
+            }
+            let dav = DavHandler::builder().filesystem(LocalFs::new(&path, false, cfg!(windows), false)).locksystem(FakeLs::new()).strip_prefix("/dav").build_handler();
+            disks.push(Disk { name: disk_name(&path, &disks), path, dav });
         }
-        let _ = self.out.send(bytes::Bytes::new());
-        st.ptys.lock().remove(&self.id);
-        st.log(Lvl::Info, format!("terminal #{} terminé", self.id));
+        if disks.is_empty() && !cfg.terminal {
+            bail!("rien à partager : choisis au moins un dossier ou le terminal");
+        }
+        Ok(Arc::new(Server {
+            name: host_name(),
+            key: Mutex::new(load_key()),
+            shell: if cfg.shell.is_empty() { default_shell() } else { cfg.shell.clone() },
+            cfg,
+            disks,
+            base: watch::channel((None, "démarrage".to_string())).0,
+            muxes: Default::default(),
+            nodes: Default::default(),
+            terms: Default::default(),
+            windows: Default::default(),
+            pending: Default::default(),
+            panel_seen: Mutex::new(None),
+            next: AtomicU64::new(1),
+            started: now(),
+            load: Default::default(),
+            warm: Default::default(),
+            hub: Mutex::new(None),
+            stop: watch::channel(false).0,
+        }))
     }
 
-    pub fn kill(&self) {
-        let _ = self.child.lock().kill();
+    pub fn code(&self) -> Option<String> {
+        self.base.borrow().0.clone().map(|base| Link { base, key: *self.key.lock() }.encode())
     }
-}
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-pub struct SessionInfo {
-    pub id: u64,
-    pub title: String,
-    pub cols: u16,
-    pub rows: u16,
-    pub viewers: usize,
-    pub age: u64,
-}
+    fn state(&self, base: Option<String>, msg: impl Into<String>) {
+        let msg = msg.into();
+        log("INFO", &msg);
+        self.base.send_replace((base, msg));
+    }
 
-impl ServerState {
-    pub fn session_list(&self) -> Vec<SessionInfo> {
-        let mut v: Vec<SessionInfo> = self
-            .ptys
-            .lock()
-            .values()
-            .map(|s| {
-                let (cols, rows) = *s.size.lock();
-                SessionInfo { id: s.id, title: s.title.clone(), cols, rows, viewers: s.viewers.load(Relaxed), age: s.created.elapsed().as_secs() }
-            })
-            .collect();
-        v.sort_by_key(|s| s.id);
+    async fn rotate(&self) -> Option<String> {
+        let k = random();
+        // Members of the group follow: they learn the new code over their encrypted link before the cut.
+        let base = self.base.borrow().0.clone();
+        let nodes: Vec<Mux> = self.nodes.lock().values().map(|n| n.mux.clone()).collect();
+        if let Some(base) = base {
+            let cmd = Link { base, key: k }.encode();
+            for m in nodes {
+                let h = Head { op: "rekey".into(), cmd: cmd.clone(), ..Default::default() };
+                let _ = tokio::time::timeout(Duration::from_secs(3), async { ask(m.open(&h).await?).await }).await;
+            }
+        }
+        *self.key.lock() = k;
+        let _ = write_private(&state_dir().join("server.key"), hex(&k));
+        for (_, m) in self.muxes.lock().drain(..) {
+            m.close();
+        }
+        log("WARN", "nouveau code : l'ancien est refusé, connexions coupées");
+        self.code()
+    }
+
+    fn pc(&self) -> Pc {
+        let (cpu, mem_used, mem_total) = self.load.lock().read();
+        static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        Pc {
+            name: self.name.clone(),
+            os: OS.get_or_init(|| sysinfo::System::long_os_version().unwrap_or_else(|| std::env::consts::OS.into())).clone(),
+            version: VERSION.into(),
+            cpu,
+            mem_used,
+            mem_total,
+            shares: self
+                .disks
+                .iter()
+                .map(|d| {
+                    let (free, total) = free_space(&d.path);
+                    Share { name: d.name.clone(), path: d.path.to_string_lossy().into(), free, total }
+                })
+                .collect(),
+            terminal: self.cfg.terminal,
+            terms: self.term_list(),
+        }
+    }
+
+    fn windows(&self) -> Vec<(u32, String)> {
+        let mut w = self.windows.lock();
+        match &*w {
+            Some((t, v)) if t.elapsed() < Duration::from_millis(1500) => v.clone(),
+            _ => {
+                let v = crate::console::list(&self.disks.iter().map(|d| d.path.clone()).collect::<Vec<_>>());
+                *w = Some((Instant::now(), v.clone()));
+                v
+            }
+        }
+    }
+
+    /// Our terminals, then every other console window open on this PC.
+    fn term_list(&self) -> Vec<Term> {
+        if !self.cfg.terminal {
+            return vec![];
+        }
+        let live = self.terms.lock().clone();
+        let mut v: Vec<Term> = live.values().filter(|t| !t.foreign).map(|t| t.info()).collect();
+        for (pid, title) in self.windows() {
+            let id = crate::console::BASE + pid as u64;
+            v.push(Term { id, title, viewers: live.get(&id).map_or(0, |t| t.info().viewers), age: 0, foreign: true });
+        }
         v
     }
 
-    pub fn spawn_pty(self: &Arc<Self>, cols: u16, rows: u16, cwd: &str) -> Result<Arc<PtySession>> {
-        use portable_pty::{CommandBuilder, PtySize, native_pty_system};
-        let size = PtySize { rows: rows.max(2), cols: cols.max(10), pixel_width: 0, pixel_height: 0 };
-        let pair = native_pty_system().openpty(size)?;
-        let mut cmd = CommandBuilder::new(&self.shell[0]);
-        cmd.args(&self.shell[1..]);
-        cmd.cwd(self.resolve(cwd).filter(|p| p.is_dir()).unwrap_or(self.root.clone()));
-        cmd.env("TERM", "xterm-256color");
-        cmd.env("COLORTERM", "truecolor");
-        cmd.env("PCLINK", "1");
-        let child = pair.slave.spawn_command(cmd)?;
-        drop(pair.slave);
-        let mut reader = pair.master.try_clone_reader()?;
-        let mut writer = pair.master.take_writer()?;
-        let (in_tx, in_rx) = std::sync::mpsc::channel::<Vec<u8>>();
-        let (out, _) = tokio::sync::broadcast::channel(1024);
-        let id = self.next_id.fetch_add(1, Relaxed);
-        let title = Path::new(&self.shell[0]).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or("shell".into());
-        let sess = Arc::new(PtySession {
-            id,
-            title,
-            created: Instant::now(),
-            viewers: AtomicUsize::new(0),
-            done: std::sync::atomic::AtomicBool::new(false),
-            input: in_tx,
-            master: Mutex::new(pair.master),
-            child: Mutex::new(child),
-            hist: Mutex::new(VecDeque::with_capacity(64 * 1024)),
-            out,
-            size: Mutex::new((size.cols, size.rows)),
-        });
-        std::thread::spawn(move || {
-            while let Ok(b) = in_rx.recv() {
-                if std::io::Write::write_all(&mut writer, &b).is_err() {
-                    break;
-                }
-                let _ = std::io::Write::flush(&mut writer);
+    /// Folder for a command: absolute path, `share` + relative path, or the first shared folder.
+    fn dir(&self, h: &Head) -> PathBuf {
+        let root = h.share.and_then(|i| self.disks.get(i)).or(self.disks.first()).map(|d| d.path.clone());
+        let root = root.or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)).unwrap_or_else(|| ".".into());
+        let p = root.join(h.cwd.replace('/', std::path::MAIN_SEPARATOR_STR));
+        if p.is_dir() { p } else { root }
+    }
+
+    /// File for `get`/`put`. With the terminal shared any path is fair game (a command could reach
+    /// it anyway); with files only, it must stay inside a shared folder.
+    fn file(&self, h: &Head) -> Result<PathBuf> {
+        if self.cfg.terminal {
+            return Ok(self.dir(&Head { cwd: String::new(), ..h.clone() }).join(&h.cwd));
+        }
+        let mut out = self.disks.get(h.share.unwrap_or(0)).context("aucun dossier partagé")?.path.clone();
+        for c in Path::new(&h.cwd).components() {
+            match c {
+                Component::Normal(p) => out.push(p),
+                Component::CurDir => {}
+                _ => bail!("chemin hors du dossier partagé"),
             }
-        });
-        let (s2, st) = (sess.clone(), self.clone());
-        std::thread::spawn(move || {
-            let mut buf = vec![0u8; 32 * 1024];
-            let mut answered_dsr = false;
-            loop {
-                match std::io::Read::read(&mut reader, &mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(mut n) => {
-                        // ConPTY asks for the cursor position (ESC[6n) at startup and blocks until
-                        // answered. Answer it here, so a terminal starts even with nobody attached.
-                        if !answered_dsr {
-                            if let Some(i) = buf[..n].windows(4).position(|w| w == b"\x1b[6n") {
-                                answered_dsr = true;
-                                let _ = s2.input.send(b"\x1b[1;1R".to_vec());
-                                buf.copy_within(i + 4..n, i);
-                                n -= 4;
-                                if n == 0 {
-                                    continue;
-                                }
+        }
+        Ok(out)
+    }
+
+    fn spawn_mux(self: &Arc<Self>, ns: NoiseStream, client: bool, from: From) -> Mux {
+        let st = self.clone();
+        Mux::new(ns, client, move |s| {
+            let st = st.clone();
+            tokio::spawn(async move {
+                if let Err(e) = st.handle(s, from).await {
+                    log("WARN", format!("{e:#}"));
+                }
+            });
+        })
+    }
+
+    async fn welcome(self: Arc<Self>, wire: Wire, from: String, local: bool) {
+        let key = *self.key.lock();
+        let (ns, hello) = match handshake_server(wire, &key).await {
+            Ok(x) => x,
+            Err(e) => return log("WARN", format!("connexion refusée ({from}) : {e:#}")),
+        };
+        let mux = self.spawn_mux(ns, false, if local { From::Local } else { From::Remote });
+        if key != *self.key.lock() {
+            return mux.close();
+        }
+        if local && !hello.node {
+            return mux.closed().await; // the panel or the CLI of this very PC
+        }
+        let who: String = hello.name.chars().filter(|c| !c.is_control()).take(40).collect();
+        self.muxes.lock().push((who.clone(), mux.clone()));
+        log("OK", format!("{who} connecté ({from})"));
+        if hello.node { self.node(&who, mux.clone()).await } else { mux.closed().await }
+        self.muxes.lock().retain(|(_, m)| !m.is_dead());
+        log("INFO", format!("{who} déconnecté"));
+    }
+
+    /// A PC joined the group: keep its description fresh while it is connected.
+    async fn node(self: &Arc<Self>, who: &str, mux: Mux) {
+        let mut name = who.to_string();
+        let mut fails = 0;
+        let mut first = true;
+        while !mux.is_dead() && fails < 3 {
+            let r = async { anyhow::Ok(serde_json::from_value::<Pc>(ask(mux.open(&Head { op: "pc".into(), ..Default::default() }).await?).await?)?) }.await;
+            match r {
+                Ok(mut pc) => {
+                    fails = 0;
+                    let mut n = self.nodes.lock();
+                    if first {
+                        // Same name twice (two installs, cloned PCs): keep both reachable. A dead entry is replaced.
+                        let taken = |x: &str| x.eq_ignore_ascii_case(&self.name) || n.get(x).is_some_and(|o| !o.mux.is_dead());
+                        name = (1..).map(|i| if i == 1 { who.to_string() } else { format!("{who}-{i}") }).find(|x| !taken(x)).unwrap();
+                        log("OK", format!("{name} a rejoint le groupe ({})", pc.roles()));
+                        first = false;
+                    }
+                    pc.name = name.clone();
+                    n.insert(name.clone(), Node { mux: mux.clone(), pc });
+                }
+                Err(_) => fails += 1,
+            }
+            tokio::select! { _ = mux.closed() => break, _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
+        }
+        mux.close();
+        if !first {
+            self.nodes.lock().remove(&name);
+        }
+    }
+
+    async fn handle(self: Arc<Self>, mut s: MuxStream, from: From) -> Result<()> {
+        let mut h: Head = serde_json::from_str(&read_line(&mut s).await?)?;
+        let private = matches!(h.op.as_str(), "status" | "rotate" | "stop" | "decide");
+        if (private && from != From::Local) || (h.op == "rekey" && (from != From::Hub || !h.to.is_empty())) {
+            return refuse(&mut s, &h.op, "réservé au PC lui-même").await;
+        }
+        if !h.to.is_empty() && !h.to.eq_ignore_ascii_case(&self.name) {
+            let mux = self.nodes.lock().iter().find(|(n, _)| n.eq_ignore_ascii_case(&h.to)).map(|(_, n)| n.mux.clone());
+            let Some(mux) = mux else { return refuse(&mut s, &h.op, &format!("{} n'est pas connecté", h.to)).await };
+            h.to.clear();
+            let mut t = mux.open(&h).await?;
+            let _ = tokio::io::copy_bidirectional_with_sizes(&mut s, &mut t, 64 * 1024, 64 * 1024).await;
+            return Ok(());
+        }
+        let term_op = matches!(h.op.as_str(), "exec" | "pty" | "kill");
+        if term_op && !self.cfg.terminal {
+            return refuse(&mut s, &h.op, "ce PC ne partage pas son terminal").await;
+        }
+        if h.op == "dav" && self.disks.is_empty() {
+            bail!("aucun disque partagé");
+        }
+        let answer = match h.op.as_str() {
+            "exec" => return self.exec(h, s).await,
+            "pty" => return self.pty(h, s).await,
+            "dav" => return self.dav(h, s).await,
+            "get" => return self.get(h, s).await,
+            "put" => return self.put(h, s).await,
+            "pc" => {
+                let st = self.clone();
+                serde_json::to_value(tokio::task::spawn_blocking(move || st.pc()).await?)?
+            }
+            "pcs" => {
+                let st = self.clone();
+                let mut v = vec![tokio::task::spawn_blocking(move || st.pc()).await?];
+                v.extend(self.nodes.lock().values().map(|n| n.pc.clone()));
+                json!(v)
+            }
+            "kill" => {
+                let t = self.terms.lock().get(&h.id).cloned();
+                match t {
+                    Some(t) => {
+                        t.kill();
+                        json!({})
+                    }
+                    None => json!({"err": "ce terminal n'existe plus"}),
+                }
+            }
+            "status" => {
+                *self.panel_seen.lock() = Some(Instant::now());
+                let (base, msg) = self.base.borrow().clone();
+                json!(Status {
+                    code: self.code().unwrap_or_default(),
+                    online: base.is_some() || (self.cfg.route == "join" && msg.starts_with("relié")),
+                    message: msg,
+                    cfg: self.cfg.clone(),
+                    started: self.started,
+                    clients: self.muxes.lock().iter().map(|(n, _)| n.clone()).collect(),
+                    pcs: std::iter::once(self.pc()).chain(self.nodes.lock().values().map(|n| n.pc.clone())).collect(),
+                    pending: self.pending.lock().iter().map(|p| Ask { id: p.id, name: p.name.clone(), number: p.number.clone() }).collect(),
+                    version: VERSION.into(),
+                })
+            }
+            "rotate" => json!({"code": self.rotate().await}),
+            "rekey" => {
+                let l = Link::decode(&h.cmd)?;
+                let mut c = Config::load().unwrap_or_else(|| self.cfg.clone());
+                c.join = l.encode();
+                c.save();
+                *self.hub.lock() = Some(l);
+                json!({})
+            }
+            "decide" => {
+                self.decide(h.id, h.cmd == "yes");
+                json!({})
+            }
+            "stop" => {
+                self.stop.send_replace(true);
+                json!({})
+            }
+            o => json!({"err": format!("opération inconnue ({o}) : mets PC-Link à jour")}),
+        };
+        s.write_all(format!("{answer}\n").as_bytes()).await?;
+        s.shutdown().await?;
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- pairing (LAN)
+
+    fn decide(&self, id: u64, yes: bool) {
+        let mut p = self.pending.lock();
+        if let Some(i) = p.iter().position(|p| p.id == id) {
+            let _ = p.remove(i).reply.send(yes);
+        }
+    }
+
+    async fn pair(self: Arc<Self>, name: String, number: String) -> Result<String> {
+        if self.cfg.route == "join" {
+            bail!("ce PC fait partie d'un groupe : demande le code au PC principal");
+        }
+        let (tx, rx) = oneshot::channel();
+        let id = self.next.fetch_add(1, Relaxed);
+        {
+            let mut p = self.pending.lock();
+            if p.len() >= 3 {
+                bail!("trop de demandes en attente sur ce PC");
+            }
+            p.push(Pending { id, name: name.clone(), number: number.clone(), reply: tx });
+        }
+        log("INFO", format!("{name} demande le code (nombre {number})"));
+        // No panel open here: ask with a plain Windows dialog.
+        if !self.panel_seen.lock().is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+            let (st, n, k) = (self.clone(), name.clone(), number.clone());
+            std::thread::spawn(move || {
+                if let Some(yes) = ask_dialog(&n, &k) {
+                    st.decide(id, yes);
+                }
+            });
+        }
+        let r = tokio::time::timeout(Duration::from_secs(120), rx).await;
+        self.pending.lock().retain(|p| p.id != id);
+        match r {
+            Ok(Ok(true)) => {
+                // Approved while the tunnel is still opening: wait for the code instead of failing.
+                let mut b = self.base.subscribe();
+                let _ = tokio::time::timeout(Duration::from_secs(100), b.wait_for(|b| b.0.is_some())).await;
+                log("OK", format!("code envoyé à {name}"));
+                self.code().context("le code n'est pas encore prêt, réessaie dans une minute")
+            }
+            Ok(_) => Err(anyhow!("refusé sur l'autre PC")),
+            Err(_) => Err(anyhow!("personne n'a validé sur l'autre PC")),
+        }
+    }
+
+    // -------------------------------------------------------------- terminals
+
+    async fn pty(self: Arc<Self>, h: Head, mut s: MuxStream) -> Result<()> {
+        let sess = if h.id > 0 {
+            let known = self.terms.lock().get(&h.id).filter(|t| !t.done()).cloned();
+            match known {
+                Some(t) => Ok(t),
+                None if h.id > crate::console::BASE => {
+                    let pid = (h.id - crate::console::BASE) as u32;
+                    let st = self.clone();
+                    tokio::task::spawn_blocking(move || {
+                        // Only a console from the list: never attach to an arbitrary process.
+                        let (_, title) = st.windows().into_iter().find(|w| w.0 == pid).context("ce terminal n'existe plus")?;
+                        let (st2, id) = (st.clone(), h.id);
+                        let t = Session::attach(pid, title, move || {
+                            // Someone may already look again through a fresh session: leave that one.
+                            let mut t = st2.terms.lock();
+                            if t.get(&id).is_some_and(|t| t.done()) {
+                                t.remove(&id);
                             }
+                        })?;
+                        st.terms.lock().insert(h.id, t.clone());
+                        anyhow::Ok(t)
+                    })
+                    .await?
+                }
+                None => Err(anyhow!("ce terminal n'existe plus")),
+            }
+        } else {
+            let id = self.next.fetch_add(1, Relaxed);
+            let argv = match h.shell.as_str() {
+                "cmd" if cfg!(windows) => vec!["cmd.exe".to_string()],
+                _ => self.shell.clone(),
+            };
+            let (st, dir) = (self.clone(), self.dir(&h));
+            tokio::task::spawn_blocking(move || {
+                let st2 = st.clone();
+                let t = Session::start(id, &argv, &dir, h.cols, h.rows, move || {
+                    st2.terms.lock().remove(&id);
+                    log("INFO", format!("terminal {id} fermé"));
+                })?;
+                if !t.done() {
+                    st.terms.lock().insert(id, t.clone());
+                }
+                log("OK", format!("terminal {id} ouvert"));
+                Ok(t)
+            })
+            .await?
+        };
+        let sess = match sess {
+            Ok(t) => t,
+            Err(e) => return refuse(&mut s, "pty", &format!("{e:#}")).await,
+        };
+        sess.viewers.fetch_add(1, Relaxed);
+        let r = attach(&sess, s).await;
+        // Nobody looks any more: stop reading that window.
+        if sess.viewers.fetch_sub(1, Relaxed) == 1 && sess.foreign {
+            self.terms.lock().retain(|_, t| !Arc::ptr_eq(t, &sess));
+            sess.kill();
+        }
+        r
+    }
+
+    // -------------------------------------------------------------- commands
+
+    /// PowerShell takes about a second to start: keep some ready, already initialised.
+    pub fn keep_warm(self: &Arc<Self>) {
+        if !cfg!(windows) || !self.cfg.terminal {
+            return;
+        }
+        let st = self.clone();
+        tokio::spawn(async move {
+            loop {
+                {
+                    let mut w = st.warm.lock().await;
+                    // Old ones miss environment changes (a freshly installed tool in PATH).
+                    w.retain_mut(|(t, c)| t.elapsed() < Duration::from_secs(600) && matches!(c.try_wait(), Ok(None)));
+                    while w.len() < 2 {
+                        match warm_ps() {
+                            Ok(c) => w.push_back((Instant::now(), c)),
+                            Err(_) => return,
                         }
-                        // Push to history and broadcast under one lock: joiners never miss or duplicate bytes.
-                        let mut h = s2.hist.lock();
-                        h.extend(&buf[..n]);
-                        let over = h.len().saturating_sub(HIST_MAX);
-                        h.drain(..over);
-                        st.bytes_out.fetch_add(n as u64 * s2.viewers.load(Relaxed).max(1) as u64, Relaxed);
-                        let _ = s2.out.send(bytes::Bytes::copy_from_slice(&buf[..n]));
                     }
                 }
+                tokio::time::sleep(Duration::from_secs(15)).await;
             }
-            s2.finish(&st);
         });
-        // ConPTY keeps its output pipe open after the shell exits: watch the process too.
-        let (s3, st3) = (sess.clone(), self.clone());
-        std::thread::spawn(move || {
-            loop {
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                if s3.done.load(Relaxed) {
-                    return;
+    }
+
+    async fn take_ps(self: &Arc<Self>) -> Result<Child> {
+        let mut w = self.warm.lock().await;
+        while let Some((_, mut c)) = w.pop_front() {
+            if matches!(c.try_wait(), Ok(None)) {
+                if let Ok(n) = warm_ps() {
+                    w.push_back((Instant::now(), n));
                 }
-                if !matches!(s3.child.lock().try_wait(), Ok(None)) {
+                return Ok(c);
+            }
+        }
+        warm_ps()
+    }
+
+    async fn exec(self: Arc<Self>, h: Head, s: MuxStream) -> Result<()> {
+        let t0 = Instant::now();
+        let dir = self.dir(&h);
+        let ps = cfg!(windows) && h.shell != "cmd";
+        let child = if ps {
+            self.take_ps().await
+        } else if cfg!(windows) {
+            let mut c = Command::new("cmd.exe");
+            #[cfg(windows)]
+            c.raw_arg(format!("/d /s /c \"chcp 65001>nul & {}\"", h.cmd));
+            piped(&mut c).current_dir(&dir).spawn().map_err(Into::into)
+        } else {
+            piped(Command::new("/bin/sh").args(["-c", &h.cmd])).current_dir(&dir).spawn().map_err(Into::into)
+        };
+        let (rd, mut wr) = tokio::io::split(s);
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => return Ok(write_frame(&mut wr, T_FAIL, format!("{e:#}").as_bytes()).await?),
+        };
+        let mut stdin = child.stdin.take();
+        let mut stdout = child.stdout.take().unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        if ps {
+            use base64::Engine;
+            let req = base64::engine::general_purpose::STANDARD.encode(format!("{}\n{}", dir.display(), h.cmd));
+            let i = stdin.as_mut().unwrap();
+            i.write_all(format!("{req}\n").as_bytes()).await?;
+            i.flush().await?;
+            // The shell answers one marker byte once it stops reading stdin for itself.
+            let mut b = [0u8; 1];
+            while let Ok(1) = stdout.read(&mut b).await {
+                if b[0] == 1 {
                     break;
                 }
             }
-            std::thread::sleep(std::time::Duration::from_millis(150)); // let the last output flush
-            s3.finish(&st3);
-        });
-        self.ptys.lock().insert(id, sess.clone());
-        self.log(Lvl::Ok, format!("terminal #{id} créé ({})", sess.title));
-        Ok(sess)
-    }
-}
-
-#[derive(Deserialize)]
-struct PtyQ {
-    #[serde(default = "d_cols")]
-    cols: u16,
-    #[serde(default = "d_rows")]
-    rows: u16,
-    #[serde(default)]
-    cwd: String,
-    /// Attach to this existing terminal; absent = create a new one.
-    id: Option<u64>,
-}
-fn d_cols() -> u16 {
-    120
-}
-fn d_rows() -> u16 {
-    32
-}
-
-async fn sessions(State(st): State<Arc<ServerState>>) -> impl IntoResponse {
-    axum::Json(st.session_list())
-}
-
-async fn kill_session(State(st): State<Arc<ServerState>>, axum::extract::Path(id): axum::extract::Path<u64>) -> StatusCode {
-    let s = st.ptys.lock().get(&id).cloned();
-    match s {
-        Some(s) => {
-            s.kill();
-            st.log(Lvl::Warn, format!("terminal #{id} fermé par un client"));
-            StatusCode::NO_CONTENT
         }
-        None => StatusCode::NOT_FOUND,
+        let (otx, mut orx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(64);
+        let o2 = otx.clone();
+        tokio::spawn(async move { pump(T_OUT, &mut stdout, otx).await });
+        tokio::spawn(async move { pump(T_ERR, &mut stderr, o2).await });
+        let mut input = frames(rd);
+        let (mut open, mut listening) = (true, true);
+        let mut code = None;
+        while open {
+            tokio::select! {
+                o = orx.recv() => match o {
+                    Some((t, d)) => if write_frame(&mut wr, t, &d).await.is_err() { kill_tree(&mut child).await; return Ok(()) },
+                    None => open = false,
+                },
+                m = input.recv(), if listening => match m {
+                    Some((T_IN, d)) => if let Some(i) = stdin.as_mut() { let _ = i.write_all(&d).await; let _ = i.flush().await; },
+                    Some((T_EOF, _)) => stdin = None,
+                    Some(_) => {}
+                    None => {
+                        // The caller left (Ctrl+C, timeout): stop the command too.
+                        if code.is_none() { kill_tree(&mut child).await; return Ok(()) }
+                        listening = false;
+                    }
+                },
+                c = child.wait(), if code.is_none() => code = Some(c?.code().unwrap_or(-1)),
+                // A program left running in the background may hold the pipes: do not wait for it.
+                _ = tokio::time::sleep(Duration::from_millis(300)), if code.is_some() => open = false,
+            }
+        }
+        let code = match code {
+            Some(c) => c,
+            None => child.wait().await?.code().unwrap_or(-1),
+        };
+        write_frame(&mut wr, T_EXIT, &code.to_le_bytes()).await?;
+        wr.shutdown().await?;
+        log(if code == 0 { "OK" } else { "WARN" }, format!("exec [{code}] {} ms  {}", t0.elapsed().as_millis(), h.cmd.chars().take(160).collect::<String>()));
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- files
+
+    async fn dav(self: Arc<Self>, h: Head, s: MuxStream) -> Result<()> {
+        let dav = self.disks.get(h.share.unwrap_or(0)).context("disque inconnu")?.dav.clone();
+        let svc = hyper::service::service_fn(move |req| {
+            let dav = dav.clone();
+            async move { Ok::<_, std::convert::Infallible>(dav.handle(req).await) }
+        });
+        let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(s), svc).await;
+        Ok(())
+    }
+
+    async fn get(self: Arc<Self>, h: Head, mut s: MuxStream) -> Result<()> {
+        let r = async {
+            let p = self.file(&h)?;
+            let f = tokio::fs::File::open(&p).await.with_context(|| format!("{}", p.display()))?;
+            let m = f.metadata().await?;
+            if m.is_dir() {
+                bail!("{} est un dossier", p.display());
+            }
+            anyhow::Ok((f, m.len()))
+        }
+        .await;
+        match r {
+            Ok((mut f, n)) => {
+                s.write_all(format!("{}\n", json!({"size": n})).as_bytes()).await?;
+                let mut b = vec![0; 256 * 1024];
+                loop {
+                    let k = f.read(&mut b).await?;
+                    if k == 0 {
+                        break;
+                    }
+                    s.write_all(&b[..k]).await?;
+                }
+                s.shutdown().await?;
+                Ok(())
+            }
+            Err(e) => refuse(&mut s, "get", &format!("{e:#}")).await,
+        }
+    }
+
+    /// `id` = expected size. Written aside then renamed: an interrupted copy leaves the old file intact.
+    async fn put(self: Arc<Self>, h: Head, mut s: MuxStream) -> Result<()> {
+        let r = async {
+            let p = self.file(&h)?;
+            if let Some(d) = p.parent() {
+                tokio::fs::create_dir_all(d).await?;
+            }
+            let part = PathBuf::from(format!("{}.pclink-part", p.display()));
+            let mut f = tokio::fs::File::create(&part).await.with_context(|| format!("{}", p.display()))?;
+            let n = tokio::io::copy_buf(&mut tokio::io::BufReader::with_capacity(256 * 1024, (&mut s).take(h.id)), &mut f).await?;
+            f.flush().await?;
+            drop(f);
+            if n != h.id {
+                let _ = tokio::fs::remove_file(&part).await;
+                bail!("copie interrompue");
+            }
+            tokio::fs::rename(&part, &p).await.with_context(|| format!("{}", p.display()))?;
+            log("OK", format!("reçu {} ({})", p.display(), human_bytes(n)));
+            anyhow::Ok(p.display().to_string())
+        }
+        .await;
+        let a = match r {
+            Ok(p) => json!({"path": p}),
+            Err(e) => json!({"err": format!("{e:#}")}),
+        };
+        s.write_all(format!("{a}\n").as_bytes()).await?;
+        s.shutdown().await?;
+        Ok(())
     }
 }
 
-async fn pty_ws(State(st): State<Arc<ServerState>>, Query(q): Query<PtyQ>, ws: WebSocketUpgrade) -> Response {
-    let sess = match q.id {
-        Some(id) => match st.ptys.lock().get(&id).cloned() {
-            Some(s) => s,
-            None => return (StatusCode::NOT_FOUND, "terminal introuvable").into_response(),
-        },
-        None => match st.spawn_pty(q.cols, q.rows, &q.cwd) {
-            Ok(s) => s,
-            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
-        },
-    };
-    ws.on_upgrade(move |s| async move {
-        sess.viewers.fetch_add(1, Relaxed);
-        st.sessions.fetch_add(1, Relaxed);
-        let _ = attach(&st, &sess, s, q.id.is_none()).await;
-        sess.viewers.fetch_sub(1, Relaxed);
-        st.sessions.fetch_sub(1, Relaxed);
-    })
+/// Snapshot shown by the panel.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Status {
+    pub code: String,
+    pub online: bool,
+    pub message: String,
+    pub cfg: Config,
+    pub started: u64,
+    pub clients: Vec<String>,
+    pub pcs: Vec<Pc>,
+    pub pending: Vec<Ask>,
+    pub version: String,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Ask {
+    pub id: u64,
+    pub name: String,
+    pub number: String,
 }
 
-async fn attach(st: &Arc<ServerState>, sess: &Arc<PtySession>, ws: WebSocket, _created: bool) -> Result<()> {
-    use portable_pty::PtySize;
-    let (mut tx, mut rx) = ws.split();
-    let (backlog, mut sub) = {
-        let h = sess.hist.lock();
-        (h.iter().copied().collect::<Vec<u8>>(), sess.out.subscribe())
-    };
-    let (cols, rows) = *sess.size.lock();
-    tx.send(Message::Text(format!("{{\"session\":{},\"title\":\"{}\",\"cols\":{cols},\"rows\":{rows}}}", sess.id, sess.title).into())).await?;
-    if !backlog.is_empty() {
-        tx.send(Message::Binary(backlog.into())).await?;
+async fn refuse(s: &mut MuxStream, op: &str, msg: &str) -> Result<()> {
+    if matches!(op, "exec" | "pty") {
+        write_frame(s, T_FAIL, msg.as_bytes()).await?;
+    } else {
+        s.write_all(format!("{}\n", json!({ "err": msg })).as_bytes()).await?;
     }
-    let mut ping = tokio::time::interval(std::time::Duration::from_secs(20));
+    s.shutdown().await?;
+    Ok(())
+}
+
+async fn attach(sess: &Arc<Session>, s: MuxStream) -> Result<()> {
+    let (rd, mut wr) = tokio::io::split(s);
+    let (hist, mut sub) = sess.join();
+    write_frame(&mut wr, T_META, json!({"id": sess.id, "title": sess.title, "cols": sess.size().0, "rows": sess.size().1, "foreign": sess.foreign}).to_string().as_bytes()).await?;
+    if !hist.is_empty() {
+        write_frame(&mut wr, T_OUT, &hist).await?;
+    }
+    if sess.done() {
+        write_frame(&mut wr, T_EXIT, &[]).await?;
+        return Ok(());
+    }
+    let mut input = frames(rd);
     loop {
         tokio::select! {
             o = sub.recv() => match o {
-                Ok(b) if b.is_empty() => break,
-                Ok(mut b) => {
-                    // Coalesce bursts into one frame: fewer round trips through the tunnel.
-                    let mut more = Vec::new();
-                    while more.len() < 256 * 1024 {
-                        match sub.try_recv() { Ok(x) if !x.is_empty() => more.extend_from_slice(&x), _ => break }
+                Ok(b) if b.is_empty() => { write_frame(&mut wr, T_EXIT, &[]).await?; break }
+                Ok(b) => {
+                    // Merge bursts: fewer, bigger frames.
+                    let mut v = b.to_vec();
+                    let mut end = false;
+                    while v.len() < 256 * 1024 {
+                        match sub.try_recv() { Ok(x) if x.is_empty() => { end = true; break } Ok(x) => v.extend_from_slice(&x), _ => break }
                     }
-                    if !more.is_empty() { let mut v = b.to_vec(); v.extend_from_slice(&more); b = v.into(); }
-                    if tx.send(Message::Binary(b)).await.is_err() { break }
+                    write_frame(&mut wr, T_OUT, &v).await?;
+                    if end { write_frame(&mut wr, T_EXIT, &[]).await?; break }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(_) => break,
             },
-            m = rx.next() => match m {
-                Some(Ok(Message::Binary(b))) => { st.bytes_in.fetch_add(b.len() as u64, Relaxed); let _ = sess.input.send(b.to_vec()); }
-                Some(Ok(Message::Text(t))) => {
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&t) {
-                        if let Some(r) = v.get("resize").and_then(|r| r.as_array()) {
-                            let c = r.first().and_then(|x| x.as_u64()).unwrap_or(80).clamp(10, 1000) as u16;
-                            let rw = r.get(1).and_then(|x| x.as_u64()).unwrap_or(24).clamp(2, 500) as u16;
-                            let mut sz = sess.size.lock();
-                            if *sz != (c, rw) {
-                                *sz = (c, rw);
-                                let _ = sess.master.lock().resize(PtySize { rows: rw, cols: c, pixel_width: 0, pixel_height: 0 });
-                            }
+            m = input.recv() => match m {
+                Some((T_IN, d)) => { let _ = sess.input.send(d); }
+                Some((T_SIZE, d)) if d.len() == 4 => sess.resize(u16::from_le_bytes([d[0], d[1]]), u16::from_le_bytes([d[2], d[3]])),
+                Some(_) => {}
+                None => break,
+            },
+        }
+    }
+    let _ = wr.shutdown().await;
+    Ok(())
+}
+
+fn piped(c: &mut Command) -> &mut Command {
+    use std::process::Stdio;
+    c.env("PCLINK", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000); // no window
+    c
+}
+
+/// Works from PowerShell 2.0 (Windows 7) to 7. Loads the slow parts first, then waits for one line:
+/// base64("folder\ncommand"). The command runs as typed; its real exit code comes back.
+/// (No double quotes in it: it travels as one -Command argument.)
+const WARM: &str = r"
+$ProgressPreference='SilentlyContinue'
+$__u=New-Object Text.UTF8Encoding $false
+try{[Console]::OutputEncoding=$__u;[Console]::InputEncoding=$__u}catch{};$OutputEncoding=$__u
+Get-ChildItem -LiteralPath $env:SystemRoot -Filter win.ini|Out-String|Out-Null
+$__l=[Console]::In.ReadLine();if(!$__l){exit 0}
+$__j=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($__l));$__i=$__j.IndexOf([char]10)
+Set-Location -LiteralPath $__j.Substring(0,$__i);[Environment]::CurrentDirectory=$__j.Substring(0,$__i)
+$__c=$__j.Substring($__i+1);[Console]::Out.Write([char]1);[Console]::Out.Flush()
+$Error.Clear();$global:LASTEXITCODE=0
+. ([scriptblock]::Create($__c))|Out-Host
+if($LASTEXITCODE){exit $LASTEXITCODE};if($Error.Count){exit 1};exit 0
+";
+
+fn warm_ps() -> Result<Child> {
+    let mut c = Command::new(powershell());
+    c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &WARM.trim().replace('\n', ";").replace('\r', "")]);
+    Ok(piped(&mut c).spawn()?)
+}
+
+async fn kill_tree(c: &mut Child) {
+    #[cfg(windows)]
+    if let Some(id) = c.id() {
+        let mut k = Command::new("taskkill");
+        k.args(["/PID", &id.to_string(), "/T", "/F"]);
+        let _ = piped(&mut k).output().await;
+    }
+    let _ = c.kill().await;
+}
+
+async fn pump<R: tokio::io::AsyncRead + Unpin>(tag: u8, r: &mut R, tx: tokio::sync::mpsc::Sender<(u8, Vec<u8>)>) {
+    let mut b = vec![0u8; 64 * 1024];
+    while let Ok(n) = r.read(&mut b).await {
+        if n == 0 || tx.send((tag, b[..n].to_vec())).await.is_err() {
+            break;
+        }
+    }
+}
+
+#[cfg(windows)]
+fn ask_dialog(name: &str, number: &str) -> Option<bool> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    let w = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let t = format!("{name} demande le code de ce PC.\n\nNombre affiché sur l'autre écran :  {number}\n\nSi c'est le même, clique sur Oui. Le code donne accès à tout ce que ce PC partage.");
+    let r = unsafe { MessageBoxW(std::ptr::null_mut(), w(&t).as_ptr(), w("PC-Link").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND) };
+    match r {
+        IDYES => Some(true),
+        IDNO => Some(false),
+        _ => None,
+    }
+}
+#[cfg(not(windows))]
+fn ask_dialog(_: &str, _: &str) -> Option<bool> {
+    None
+}
+
+// ------------------------------------------------------------------ life cycle
+
+/// Run the server until it is stopped (Ctrl+C, or the panel).
+pub async fn run(cfg: Config) -> Result<()> {
+    let st = Server::new(cfg)?;
+    // Raw encrypted connections: this PC's panel, and the local network.
+    let mut lan = None;
+    for p in [47811u16, 0] {
+        if let Ok(l) = tokio::net::TcpListener::bind(("0.0.0.0", p)).await {
+            lan = Some(l);
+            break;
+        }
+    }
+    let lan = lan.context("réseau indisponible")?;
+    let port = lan.local_addr()?.port();
+    save_json("server.json", &Running { pid: std::process::id(), port });
+    log("INFO", format!("PC-Link {VERSION} démarre : {} ({})", st.cfg.roles(), st.cfg.shares.join(", ")));
+
+    let s2 = st.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, from)) = lan.accept().await else { continue };
+            let st = s2.clone();
+            tokio::spawn(async move {
+                use futures_util::StreamExt;
+                let mut w = tcp_wire(sock);
+                match tokio::time::timeout(Duration::from_secs(10), w.next()).await {
+                    Ok(Some(Ok(b))) if b.as_ref() == b"T" => st.welcome(w, format!("réseau local {}", from.ip()), from.ip().is_loopback()).await,
+                    Ok(Some(Ok(b))) if b.as_ref() == b"P" => {
+                        let st2 = st.clone();
+                        if let Err(e) = crate::lan::give_code(w, |n, k| st2.pair(n, k)).await {
+                            log("WARN", format!("demande de code : {e:#}"));
                         }
                     }
+                    _ => {}
                 }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                _ => {}
-            },
-            _ = ping.tick() => { if tx.send(Message::Ping(Default::default())).await.is_err() { break } }
+            });
+        }
+    });
+    let s3 = st.clone();
+    tokio::spawn(crate::lan::responder(st.name.clone(), port, move || key_id(&s3.key.lock())));
+    st.keep_warm();
+
+    match st.cfg.route.as_str() {
+        "lan" => {
+            let ip = lan_ip().unwrap_or("127.0.0.1".into());
+            st.state(Some(format!("tcp://{ip}:{port}")), "prêt sur le réseau local");
+        }
+        "join" => {
+            let link = Link::decode(&st.cfg.join)?;
+            *st.hub.lock() = Some(link);
+            tokio::spawn(join_loop(st.clone()));
+        }
+        _ => {
+            // Cloudflare only ever sees this port, and only encrypted bytes go through it.
+            let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let wport = ws.local_addr()?.port();
+            let s4 = st.clone();
+            tokio::spawn(async move {
+                loop {
+                    let Ok((sock, _)) = ws.accept().await else { continue };
+                    let st = s4.clone();
+                    tokio::spawn(async move {
+                        let _ = sock.set_nodelay(true);
+                        if let Ok(Ok(w)) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(sock)).await {
+                            st.welcome(ws_wire(w), "Internet".into(), false).await;
+                        }
+                    });
+                }
+            });
+            let s5 = st.clone();
+            tokio::spawn(crate::tunnel::run(wport, move |b, m| s5.state(b, m)));
         }
     }
-    let _ = tx.send(Message::Close(None)).await;
+    // Keep the code readable for `pclink code` and scripts on this PC.
+    let mut stop = st.stop.subscribe();
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {},
+        _ = stop.wait_for(|s| *s) => {},
+    }
+    log("INFO", "serveur arrêté");
+    for (_, m) in st.muxes.lock().drain(..) {
+        m.close();
+    }
+    for t in st.terms.lock().values() {
+        t.kill();
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = std::fs::remove_file(state_dir().join("server.json"));
     Ok(())
 }
 
-// ---------------------------------------------------------------- EXEC
-
-#[derive(Deserialize)]
-struct ExecReq {
-    cmd: String,
-    #[serde(default)]
-    cwd: String,
-}
-
-async fn exec_ws(State(st): State<Arc<ServerState>>, ws: WebSocketUpgrade) -> Response {
-    ws.on_upgrade(move |s| async move {
-        st.sessions.fetch_add(1, Relaxed);
-        if let Err(e) = run_exec(&st, s).await {
-            st.log(Lvl::Warn, format!("exec: {e}"));
-        }
-        st.sessions.fetch_sub(1, Relaxed);
-    })
-}
-
-/// Wrap a command line for the remote OS shell, keeping the real exit code.
-fn exec_argv(cmd: &str) -> Vec<String> {
-    if cfg!(windows) {
-        let ps = if which("pwsh.exe").is_some() { "pwsh.exe" } else { "powershell.exe" };
-        // The user command runs from $env:PCLINK_CMD so error messages quote it, not this wrapper.
-        let _ = cmd;
-        let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;$global:LASTEXITCODE=0;$__e=$Error.Count;. ([scriptblock]::Create($env:PCLINK_CMD)) | Out-Host;$__ok=($Error.Count -eq $__e);if($LASTEXITCODE){exit $LASTEXITCODE};if(-not $__ok){exit 1};exit 0".to_string();
-        vec![ps.into(), "-NoProfile".into(), "-NonInteractive".into(), "-Command".into(), script]
-    } else {
-        vec!["/bin/sh".into(), "-c".into(), cmd.into()]
-    }
-}
-
-async fn run_exec(st: &Arc<ServerState>, ws: WebSocket) -> Result<()> {
-    let (mut tx, mut rx) = ws.split();
-    let req: ExecReq = match rx.next().await {
-        Some(Ok(Message::Text(t))) => serde_json::from_str(&t)?,
-        _ => anyhow::bail!("requête exec invalide"),
-    };
-    st.log(Lvl::Info, format!("exec   {}", req.cmd.chars().take(80).collect::<String>()));
-    let argv = exec_argv(&req.cmd);
-    let mut child = tokio::process::Command::new(&argv[0])
-        .args(&argv[1..])
-        .current_dir(st.resolve(&req.cwd).filter(|p| p.is_dir()).unwrap_or(st.root.clone()))
-        .env("PCLINK", "1")
-        .env("PCLINK_CMD", &req.cmd)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    let mut stdin = child.stdin.take();
-    let (otx, mut orx) = tokio::sync::mpsc::channel::<(u8, Vec<u8>)>(64);
-    for (tag, mut pipe) in [
-        (TAG_STDOUT, Box::new(child.stdout.take().unwrap()) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
-        (TAG_STDERR, Box::new(child.stderr.take().unwrap())),
-    ] {
-        let otx = otx.clone();
-        tokio::spawn(async move {
-            let mut buf = vec![0u8; 32 * 1024];
-            while let Ok(n) = pipe.read(&mut buf).await {
-                if n == 0 || otx.send((tag, buf[..n].to_vec())).await.is_err() {
-                    break;
-                }
+/// Member of a group: stay connected to the main PC, which serves everything under its own code.
+async fn join_loop(st: Arc<Server>) {
+    let mut wait = 1;
+    loop {
+        let Some(link) = st.hub.lock().clone() else { return };
+        st.state(None, "connexion au PC principal");
+        match dial(&link, &Hello { node: true, name: st.name.clone() }).await {
+            Ok((ns, route)) => {
+                let m = st.spawn_mux(ns, true, From::Hub);
+                st.state(None, format!("relié au groupe ({route})"));
+                wait = 1;
+                m.closed().await;
+                st.state(None, "PC principal déconnecté, nouvel essai");
             }
-        });
-    }
-    drop(otx);
-    let mut streams_open = true;
-    let code = loop {
-        tokio::select! {
-            o = orx.recv(), if streams_open => match o {
-                Some((tag, d)) => {
-                    let mut f = Vec::with_capacity(d.len() + 1);
-                    f.push(tag);
-                    f.extend_from_slice(&d);
-                    st.bytes_out.fetch_add(f.len() as u64, Relaxed);
-                    if tx.send(Message::Binary(f.into())).await.is_err() { return Ok(()) }
-                }
-                None => streams_open = false,
-            },
-            m = rx.next() => match m {
-                Some(Ok(Message::Binary(b))) => if let Some(i) = stdin.as_mut() { let _ = i.write_all(&b).await; },
-                Some(Ok(Message::Text(t))) if t.as_str() == "eof" => { stdin = None; }
-                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => { let _ = child.kill().await; return Ok(()) }
-                _ => {}
-            },
-            s = child.wait(), if !streams_open => break s?.code().unwrap_or(-1),
+            Err(e) => st.state(None, format!("groupe injoignable : {e:#}")),
         }
-    };
-    let _ = tx.send(Message::Text(format!("{{\"exit\":{code}}}").into())).await;
-    let _ = tx.send(Message::Close(None)).await;
-    Ok(())
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        wait = (wait * 2).min(20);
+    }
 }
 
-/// Bind on localhost (the tunnel is the only way in from outside).
-pub async fn bind(port: u16, lan: bool) -> Result<tokio::net::TcpListener> {
-    let ip = if lan { "0.0.0.0" } else { "127.0.0.1" };
-    Ok(tokio::net::TcpListener::bind((ip, port)).await?)
+fn lan_ip() -> Option<String> {
+    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    s.connect("1.1.1.1:80").ok()?;
+    Some(s.local_addr().ok()?.ip().to_string())
 }
 
-pub async fn serve(listener: tokio::net::TcpListener, state: Arc<ServerState>) -> Result<()> {
-    let app = router(state);
-    axum::serve(listener, app).await?;
-    Ok(())
+/// Talk to the server of this PC, if it runs.
+pub async fn local(h: Head) -> Result<serde_json::Value> {
+    let r: Running = load_json("server.json").context("aucun partage en cours sur ce PC")?;
+    let link = Link { base: format!("tcp://127.0.0.1:{}", r.port), key: load_key() };
+    let s = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", r.port))).await.ok().and_then(|s| s.ok());
+    let s = s.context("aucun partage en cours sur ce PC")?;
+    let mut w = tcp_wire(s);
+    futures_util::SinkExt::send(&mut w, Bytes::from_static(b"T")).await?;
+    let ns = handshake_client(w, &link.key, &Hello { node: false, name: String::new() }).await?;
+    let m = Mux::new(ns, true, |_| {});
+    let r = ask(m.open(&h).await?).await;
+    m.close();
+    r
 }
+
+pub async fn status() -> Option<Status> {
+    serde_json::from_value(local(Head { op: "status".into(), ..Default::default() }).await.ok()?).ok()
+}
+

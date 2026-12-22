@@ -26,23 +26,55 @@ pub fn nz(v: u16) -> core::num::NonZeroU16 {
     core::num::NonZeroU16::new(v.max(1)).unwrap()
 }
 
+/// Console without VT support (Windows 7, 8, early 10): only the 16 basic colours can be shown.
+fn legacy() -> bool {
+    static L: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    #[cfg(windows)]
+    return *L.get_or_init(|| !crossterm::ansi_support::supports_ansi());
+    #[cfg(not(windows))]
+    *L.get_or_init(|| false)
+}
+
+const BASE: [Color; 16] = [
+    Color::Black, Color::Red, Color::Green, Color::Yellow, Color::Blue, Color::Magenta, Color::Cyan, Color::Gray,
+    Color::DarkGray, Color::LightRed, Color::LightGreen, Color::LightYellow, Color::LightBlue, Color::LightMagenta, Color::LightCyan, Color::White,
+];
+
+fn to16(r: u8, g: u8, b: u8) -> Color {
+    let max = r.max(g).max(b);
+    if max - r.min(g).min(b) < 40 {
+        return match max { 0..50 => Color::Black, 50..150 => Color::DarkGray, 150..225 => Color::Gray, _ => Color::White };
+    }
+    let on = |c: u8| (c as u16 * 2 > max as u16) as usize;
+    BASE[on(r) | on(g) << 1 | on(b) << 2 | if max > 180 { 8 } else { 0 }]
+}
+
 fn color(c: vt100::Color, default: Color) -> Color {
     match c {
         vt100::Color::Default => default,
+        vt100::Color::Idx(i @ 0..16) => BASE[i as usize],
+        vt100::Color::Idx(i) if legacy() => match i {
+            232.. => { let v = 8 + (i - 232) * 10; to16(v, v, v) }
+            _ => { let i = i - 16; let l = |x: u8| if x == 0 { 0 } else { 55 + x * 40 }; to16(l(i / 36), l(i / 6 % 6), l(i % 6)) }
+        },
         vt100::Color::Idx(i) => Color::Indexed(i),
+        vt100::Color::Rgb(r, g, b) if legacy() => to16(r, g, b),
         vt100::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
     }
 }
 
-/// Paint the screen; returns the cursor cell if it should be shown.
+/// Paint the screen; returns the cursor cell if it should be shown. A screen taller than `area`
+/// (a window of the other PC) is shifted so its cursor line stays visible.
 pub fn draw(screen: &vt100::Screen, area: Rect, buf: &mut Buffer, fg: Color, bg: Color) -> Option<(u16, u16)> {
     use ratatui::style::Modifier;
+    let (r, c) = screen.cursor_position();
+    let off = if screen.size().0.get() > area.height { (r + 1).saturating_sub(area.height) } else { 0 };
     for row in 0..area.height {
         for col in 0..area.width {
             let (x, y) = (area.x + col, area.y + row);
             let out = &mut buf[(x, y)];
             out.reset();
-            let Some(cell) = screen.cell(row, col) else {
+            let Some(cell) = screen.cell(row + off, col) else {
                 out.set_bg(bg);
                 continue;
             };
@@ -72,12 +104,16 @@ pub fn draw(screen: &vt100::Screen, area: Rect, buf: &mut Buffer, fg: Color, bg:
             out.modifier = m;
         }
     }
-    let (r, c) = screen.cursor_position();
+    let r = r - off;
     (!screen.hide_cursor() && screen.scrollback() == 0 && r < area.height && c < area.width).then(|| (area.x + c, area.y + r))
 }
 
 /// xterm encoding of a key press.
-pub fn key_bytes(k: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
+pub fn key_bytes(mut k: KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
+    // AltGr arrives as Ctrl+Alt on Windows: @ # { [ | \ on many European keyboards are plain characters.
+    if matches!(k.code, KeyCode::Char(c) if !c.is_ascii_alphabetic()) && k.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT) {
+        k.modifiers.remove(KeyModifiers::CONTROL | KeyModifiers::ALT);
+    }
     let alt = k.modifiers.contains(KeyModifiers::ALT);
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let shift = k.modifiers.contains(KeyModifiers::SHIFT);
@@ -173,6 +209,7 @@ mod tests {
         assert_eq!(key_bytes(k(KeyCode::Up, KeyModifiers::NONE), false).unwrap(), b"\x1b[A");
         assert_eq!(key_bytes(k(KeyCode::Up, KeyModifiers::NONE), true).unwrap(), b"\x1bOA");
         assert_eq!(key_bytes(k(KeyCode::Right, KeyModifiers::CONTROL), false).unwrap(), b"\x1b[1;5C");
+        assert_eq!(key_bytes(k(KeyCode::Char('@'), KeyModifiers::CONTROL | KeyModifiers::ALT), false).unwrap(), b"@");
         assert_eq!(key_bytes(k(KeyCode::Char('x'), KeyModifiers::ALT), false).unwrap(), b"\x1bx");
     }
 }

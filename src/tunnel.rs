@@ -1,74 +1,98 @@
-//! Cloudflare quick tunnel: runs `cloudflared` against our localhost port and
-//! reports the public https URL. Downloads cloudflared once if it is missing.
+//! Cloudflare quick tunnel: runs `cloudflared` in front of our local port and keeps it alive.
+//! Downloads cloudflared once if missing (an older, still compatible build on Windows 7 and 8).
 
+use crate::common::{self, sha256};
 use anyhow::{Context, Result, bail};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
-use tokio::sync::watch;
 
-#[derive(Clone, Debug, PartialEq)]
-pub enum TunnelState {
-    Starting(String),
-    Online(String),
-    Failed(String),
-}
+/// Last release built with Go 1.20, the last Go version that runs on Windows 7 / 8.
+const LEGACY: &str = "2023.10.0";
 
 fn exe_name() -> &'static str {
     if cfg!(windows) { "cloudflared.exe" } else { "cloudflared" }
 }
 
-/// PATH, then next to our own binary, then the default Windows install dir, then ~/.pclink/bin.
-pub fn find_cloudflared() -> Option<PathBuf> {
-    if let Some(p) = crate::server::which(exe_name()) {
-        return Some(p);
-    }
-    let mut cands = vec![crate::common::state_dir().join("bin").join(exe_name())];
-    if let Ok(me) = std::env::current_exe() {
-        if let Some(d) = me.parent() {
-            cands.insert(0, d.join(exe_name()));
-        }
-    }
-    if cfg!(windows) {
-        cands.push(PathBuf::from(r"C:\Program Files (x86)\cloudflared\cloudflared.exe"));
-        cands.push(PathBuf::from(r"C:\Program Files\cloudflared\cloudflared.exe"));
-    }
-    cands.into_iter().find(|p| p.is_file())
+/// True on Windows older than 10, where current cloudflared builds do not start.
+fn old_windows() -> bool {
+    static O: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *O.get_or_init(|| {
+        cfg!(windows) && (std::env::var("PCLINK_OLD_WINDOWS").is_ok() || sysinfo::System::kernel_version().and_then(|b| b.parse::<u32>().ok()).is_some_and(|b| b < 10240))
+    })
 }
 
-/// Official release asset from github.com/cloudflare/cloudflared.
-async fn download(state: &watch::Sender<TunnelState>) -> Result<PathBuf> {
+fn find() -> Option<PathBuf> {
+    let bin = common::state_dir().join("bin");
+    if old_windows() {
+        return Some(bin.join("cloudflared-win7.exe")).filter(|p| p.is_file());
+    }
+    let mut c = vec![bin.join(exe_name())];
+    if let Some(d) = std::env::current_exe().ok().and_then(|m| m.parent().map(|d| d.to_path_buf())) {
+        c.push(d.join(exe_name()));
+    }
+    c.push(r"C:\Program Files (x86)\cloudflared\cloudflared.exe".into());
+    c.push(r"C:\Program Files\cloudflared\cloudflared.exe".into());
+    crate::server::which(exe_name()).or_else(|| c.into_iter().find(|p| p.is_file()))
+}
+
+/// Official release from github.com/cloudflare/cloudflared, checked against the digest GitHub publishes.
+fn download() -> Result<PathBuf> {
     let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
         ("windows", "x86_64") => "cloudflared-windows-amd64.exe",
         ("windows", "x86") => "cloudflared-windows-386.exe",
         ("linux", "x86_64") => "cloudflared-linux-amd64",
         ("linux", "aarch64") => "cloudflared-linux-arm64",
-        ("linux", "arm") => "cloudflared-linux-arm",
-        (os, arch) => bail!("cloudflared introuvable : installe-le pour {os}/{arch} (brew install cloudflared, etc.)"),
+        (os, arch) => bail!("installe cloudflared pour {os}/{arch}"),
     };
-    let _ = state.send(TunnelState::Starting("téléchargement de cloudflared…".into()));
-    let url = format!("https://github.com/cloudflare/cloudflared/releases/latest/download/{asset}");
-    let client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::limited(10)).build()?;
-    let bytes = client.get(&url).send().await?.error_for_status()?.bytes().await?;
-    let dir = crate::common::state_dir().join("bin");
+    let which = if old_windows() { format!("tags/{LEGACY}") } else { "latest".into() };
+    let meta = common::http_get(&format!("https://api.github.com/repos/cloudflare/cloudflared/releases/{which}"), "application/vnd.github+json", 20, 4 << 20)?;
+    let meta: serde_json::Value = serde_json::from_slice(&meta)?;
+    let a = meta["assets"].as_array().and_then(|v| v.iter().find(|a| a["name"] == asset)).context("version de cloudflared introuvable")?;
+    let b = common::http_get(a["browser_download_url"].as_str().context("adresse absente")?, "application/octet-stream", 600, 200 << 20)?;
+    if a["size"].as_u64().is_some_and(|s| s != b.len() as u64) || a["digest"].as_str().is_some_and(|d| d != format!("sha256:{}", common::hex(&sha256(&[&b])))) {
+        bail!("fichier cloudflared incomplet ou modifié");
+    }
+    let dir = common::state_dir().join("bin");
     std::fs::create_dir_all(&dir)?;
-    let dest = dir.join(exe_name());
-    std::fs::write(&dest, &bytes)?;
+    let dest = dir.join(if old_windows() { "cloudflared-win7.exe" } else { exe_name() });
+    let tmp = dest.with_extension("part");
+    std::fs::write(&tmp, &b)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
+    std::fs::rename(&tmp, &dest)?;
     Ok(dest)
 }
 
-/// Start the tunnel; the returned child must be kept alive (killed on drop).
-pub async fn start(port: u16, state: watch::Sender<TunnelState>) -> Result<Child> {
-    let exe = match find_cloudflared() {
+/// Keep a tunnel open for ever. `state(address once usable, message)` reports every change.
+pub async fn run(port: u16, state: impl Fn(Option<String>, String)) {
+    let mut wait = 2;
+    loop {
+        let t = Instant::now();
+        if let Err(e) = once(port, &state).await {
+            state(None, format!("tunnel : {e:#}"));
+        }
+        if t.elapsed() > Duration::from_secs(300) {
+            wait = 2;
+        }
+        tokio::time::sleep(Duration::from_secs(wait)).await;
+        wait = (wait * 2).min(60);
+    }
+}
+
+async fn once(port: u16, state: &impl Fn(Option<String>, String)) -> Result<()> {
+    let exe = match find() {
         Some(p) => p,
-        None => download(&state).await.context("téléchargement de cloudflared")?,
+        None => {
+            state(None, "téléchargement de cloudflared (une seule fois)".into());
+            tokio::task::spawn_blocking(download).await?.context("téléchargement de cloudflared")?
+        }
     };
-    let _ = state.send(TunnelState::Starting("ouverture du tunnel Cloudflare…".into()));
+    state(None, "ouverture du tunnel Cloudflare".into());
     let mut cmd = Command::new(exe);
     cmd.args(["tunnel", "--no-autoupdate", "--url", &format!("http://127.0.0.1:{port}")])
         .stdin(std::process::Stdio::null())
@@ -80,43 +104,33 @@ pub async fn start(port: u16, state: watch::Sender<TunnelState>) -> Result<Child
     let mut child = cmd.spawn().context("lancement de cloudflared")?;
     #[cfg(windows)]
     kill_with_parent(&child);
-    let stderr = child.stderr.take().unwrap();
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        let mut url: Option<String> = None;
-        let mut dns_check = false;
-        while let Ok(Some(l)) = lines.next_line().await {
-            if url.is_none() {
-                if let Some(u) = extract_url(&l) {
-                    let _ = state.send(TunnelState::Starting(format!("connexion au réseau Cloudflare… {u}")));
-                    url = Some(u);
+    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
+    let (mut url, mut linked, mut last_err) = (None, false, String::new());
+    let mut online = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(1000));
+    loop {
+        tokio::select! {
+            l = lines.next_line() => {
+                let Ok(Some(l)) = l else { break };
+                if url.is_none() { url = extract_url(&l); }
+                if l.contains(" ERR ") { last_err = l.split(" ERR ").nth(1).unwrap_or("").chars().take(160).collect(); }
+                if l.contains("Registered tunnel connection") && !linked {
+                    linked = true;
+                    if url.is_some() { state(None, "l'adresse se propage (quelques secondes à 1 min)".into()); }
                 }
             }
-            if let Some(u) = &url {
-                if l.contains("Registered tunnel connection") && !dns_check {
-                    // Only announce the code once the public name actually resolves.
-                    dns_check = true;
-                    let _ = state.send(TunnelState::Starting("propagation DNS du tunnel (≈ 1 min)…".into()));
-                    let (st2, u2) = (state.clone(), u.clone());
-                    tokio::spawn(async move {
-                        let host = u2.trim_start_matches("https://").to_string();
-                        for _ in 0..90 {
-                            if crate::common::doh_resolve(&host).await.is_some() {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                        }
-                        let _ = st2.send(TunnelState::Online(u2));
-                    });
+            // The name must exist in DNS before the code is worth giving.
+            _ = tick.tick(), if linked && !online && url.is_some() => {
+                let u = url.clone().unwrap();
+                if common::doh(u.trim_start_matches("https://")).await.is_some() {
+                    online = true;
+                    state(Some(u), "en ligne sur Internet".into());
                 }
-            }
-            if l.contains("ERR") && url.is_none() && l.contains("failed to request quick Tunnel") {
-                let _ = state.send(TunnelState::Failed("Cloudflare a refusé le tunnel rapide (réessaie dans un instant)".into()));
             }
         }
-        let _ = state.send(TunnelState::Failed("cloudflared s'est arrêté".into()));
-    });
-    Ok(child)
+    }
+    let _ = child.kill().await;
+    bail!("cloudflared s'est arrêté{}", if last_err.is_empty() { String::new() } else { format!(" ({last_err})") })
 }
 
 /// Put cloudflared in a kill-on-close job: it dies with us even if we are killed hard.

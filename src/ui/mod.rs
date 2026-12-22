@@ -1,142 +1,209 @@
-//! Shared look: palette, animated logo, small widgets, terminal lifecycle.
+//! Black and white look shared by every screen. Only the 16 basic colours and characters found in
+//! Consolas / Lucida Console, so it looks the same in the old console of Windows 7 and 10.
 
-pub mod client_ui;
-pub mod server_ui;
+pub mod panel;
+pub mod shell;
 pub mod term;
 
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{
-    buffer::Buffer,
+    Frame,
     layout::Rect,
     style::{Color, Modifier, Style},
+    symbols::border,
     text::{Line, Span},
-    widgets::{Block, BorderType, Borders},
+    widgets::{Block, Borders, Clear, Paragraph},
 };
-use std::time::Instant;
 
-// Warm amber + teal on graphite. Contrast checked against BG (all text ≥ 4.5:1 except DIM labels ≥ 3:1).
-pub const BG: Color = Color::Rgb(12, 14, 17);
-pub const PANEL: Color = Color::Rgb(18, 21, 26);
-pub const LINE: Color = Color::Rgb(44, 51, 60);
-pub const TEXT: Color = Color::Rgb(222, 227, 232);
-pub const DIM: Color = Color::Rgb(122, 133, 145);
-pub const AMBER: Color = Color::Rgb(255, 181, 46);
-pub const TEAL: Color = Color::Rgb(56, 214, 190);
-pub const OK: Color = Color::Rgb(94, 224, 138);
-pub const BAD: Color = Color::Rgb(255, 120, 112);
-pub const CREAM: Color = Color::Rgb(255, 236, 196);
+pub const BG: Color = Color::Black;
+pub const FG: Color = Color::White;
+pub const MID: Color = Color::Gray;
+pub const DIM: Color = Color::DarkGray;
 
 pub fn st(fg: Color) -> Style {
-    Style::default().fg(fg)
+    Style::new().fg(fg).bg(BG)
 }
-pub fn bold(fg: Color) -> Style {
-    Style::default().fg(fg).add_modifier(Modifier::BOLD)
+pub fn bold() -> Style {
+    st(FG).add_modifier(Modifier::BOLD)
+}
+/// Selection: plain inversion with explicit colours (the "reversed" attribute is ignored by Windows 7).
+pub fn sel() -> Style {
+    Style::new().fg(BG).bg(FG)
 }
 
-/// Rounded panel with a small title chip.
-pub fn panel<'a>(title: &'a str, focus: bool) -> Block<'a> {
-    let c = if focus { AMBER } else { LINE };
-    Block::default()
+pub fn text(f: &mut Frame, r: Rect, l: impl Into<Line<'static>>) {
+    if r.height > 0 && r.width > 0 && r.y < f.area().bottom() {
+        f.render_widget(Paragraph::new(l.into()).style(st(MID)), Rect { height: 1, ..r });
+    }
+}
+
+pub fn frame(title: &str, strong: bool) -> Block<'static> {
+    Block::new()
         .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(st(c))
-        .style(Style::default().bg(PANEL))
-        .title(Line::from(vec![Span::styled(" ", st(c)), Span::styled(title, bold(if focus { AMBER } else { DIM })), Span::raw(" ")]))
+        .border_set(border::PLAIN)
+        .border_style(st(if strong { FG } else { DIM }))
+        .style(st(MID))
+        .title(Span::styled(format!(" {title} "), if strong { bold() } else { st(MID) }))
 }
 
-pub fn fill(buf: &mut Buffer, area: Rect, bg: Color) {
-    for y in area.top()..area.bottom() {
-        for x in area.left()..area.right() {
-            buf[(x, y)].reset();
-            buf[(x, y)].set_bg(bg);
+/// Centered window on top of everything.
+pub fn window(f: &mut Frame, w: u16, h: u16, title: &str) -> Rect {
+    let a = f.area();
+    let (w, h) = (w.min(a.width), h.min(a.height));
+    let r = Rect { x: (a.width - w) / 2, y: (a.height - h) / 2, width: w, height: h };
+    f.render_widget(Clear, r);
+    let b = frame(title, true);
+    let i = b.inner(r);
+    f.render_widget(b, r);
+    Rect { x: i.x + 1, width: i.width.saturating_sub(2), ..i }
+}
+
+pub fn cut(s: &str, w: usize) -> String {
+    if s.chars().count() <= w { s.to_string() } else { s.chars().take(w.saturating_sub(1)).chain(['…']).collect() }
+}
+/// Keep the end of a long path.
+pub fn cut_left(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n <= w { s.to_string() } else { ['…'].into_iter().chain(s.chars().skip(n + 1 - w.max(1))).collect() }
+}
+
+/// Split a sentence on several lines.
+pub fn wrap(s: &str, w: usize) -> Vec<String> {
+    let mut v = vec![String::new()];
+    for word in s.split_whitespace() {
+        let l = v.last_mut().unwrap();
+        if !l.is_empty() && l.chars().count() + 1 + word.chars().count() > w {
+            v.push(word.into());
+        } else {
+            if !l.is_empty() {
+                l.push(' ');
+            }
+            l.push_str(word);
         }
+    }
+    v
+}
+
+/// Bottom bar: "touche action".
+pub fn keys(f: &mut Frame, r: Rect, k: &[(&str, &str)]) {
+    let mut v = vec![];
+    for (a, b) in k {
+        v.push(Span::styled(format!(" {a} "), sel()));
+        v.push(Span::styled(format!(" {b}  "), st(MID)));
+    }
+    text(f, r, Line::from(v));
+}
+
+#[derive(Default, Clone)]
+pub struct Input {
+    pub value: String,
+    cur: usize,
+}
+impl Input {
+    pub fn new(v: &str) -> Self {
+        Input { value: v.into(), cur: v.chars().count() }
+    }
+    fn at(&self, i: usize) -> usize {
+        self.value.char_indices().nth(i).map(|x| x.0).unwrap_or(self.value.len())
+    }
+    pub fn insert(&mut self, s: &str) {
+        let s: String = s.chars().filter(|c| !c.is_control()).collect();
+        let i = self.at(self.cur);
+        self.value.insert_str(i, &s);
+        self.cur += s.chars().count();
+    }
+    pub fn key(&mut self, k: KeyEvent) {
+        let n = self.value.chars().count();
+        let ctrl = k.modifiers.contains(KeyModifiers::CONTROL) && !k.modifiers.contains(KeyModifiers::ALT);
+        match k.code {
+            KeyCode::Char('v') if ctrl => {
+                if let Some(c) = paste() {
+                    self.insert(c.trim());
+                }
+            }
+            KeyCode::Char('u') if ctrl => *self = Input::default(),
+            KeyCode::Char(c) if !ctrl => self.insert(&c.to_string()),
+            KeyCode::Backspace if self.cur > 0 => {
+                self.cur -= 1;
+                let i = self.at(self.cur);
+                self.value.remove(i);
+            }
+            KeyCode::Delete if self.cur < n => {
+                let i = self.at(self.cur);
+                self.value.remove(i);
+            }
+            KeyCode::Left => self.cur = self.cur.saturating_sub(1),
+            KeyCode::Right => self.cur = (self.cur + 1).min(n),
+            KeyCode::Home => self.cur = 0,
+            KeyCode::End => self.cur = n,
+            _ => {}
+        }
+    }
+    pub fn draw(&self, f: &mut Frame, r: Rect) {
+        let w = r.width.saturating_sub(1).max(1) as usize;
+        let start = self.cur.saturating_sub(w);
+        let s: String = self.value.chars().skip(start).take(w).collect();
+        f.render_widget(Paragraph::new(format!("{s:<w$} ")).style(sel()), Rect { height: 1, ..r });
+        f.set_cursor_position((r.x + (self.cur - start) as u16, r.y));
     }
 }
 
-const LOGO: [&str; 3] = ["▛▀▖▞▀▖  ▌  ▜▘▙ ▌▌▗▘", "▙▄▘▌    ▌  ▐ ▌▚▌▙▘ ", "▌  ▝▀▘  ▙▄▖▟▖▌ ▌▌▝▖"];
-pub const LOGO_W: u16 = 19;
+pub fn copy(s: &str) -> bool {
+    let (cmd, args): (&str, &[&str]) = if cfg!(windows) { ("clip.exe", &[]) } else if cfg!(target_os = "macos") { ("pbcopy", &[]) } else { ("xclip", &["-selection", "clipboard"]) };
+    let mut c = std::process::Command::new(cmd);
+    c.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    let data: Vec<u8> = if cfg!(windows) && !s.is_ascii() { [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(|c| c.to_le_bytes())).collect() } else { s.as_bytes().to_vec() };
+    c.spawn().and_then(|mut p| {
+        std::io::Write::write_all(&mut p.stdin.take().unwrap(), &data)?;
+        p.wait()
+    })
+    .is_ok_and(|s| s.success())
+}
 
-/// Logo with a light sweep moving across it.
-pub fn logo(buf: &mut Buffer, x: u16, y: u16, t0: Instant) {
-    let phase = (t0.elapsed().as_millis() / 45) as i32 % 70 - 15;
-    for (r, row) in LOGO.iter().enumerate() {
-        for (c, ch) in row.chars().enumerate() {
-            let d = (c as i32 + r as i32 - phase).abs();
-            let col = if d <= 1 { CREAM } else if d <= 3 { Color::Rgb(255, 205, 120) } else { AMBER };
-            if x + (c as u16) < buf.area.right() && y + (r as u16) < buf.area.bottom() {
-                buf[(x + c as u16, y + r as u16)].set_char(ch).set_fg(col);
+#[cfg(windows)]
+pub fn paste() -> Option<String> {
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(13); // CF_UNICODETEXT
+        let mut out = None;
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let max = GlobalSize(h) / 2;
+                let n = (0..max).find(|i| *p.add(*i) == 0).unwrap_or(max);
+                out = Some(String::from_utf16_lossy(std::slice::from_raw_parts(p, n)));
+                GlobalUnlock(h);
             }
         }
+        CloseClipboard();
+        out
     }
 }
-
-/// One-line brand mark for compact layouts.
-pub fn mark(t0: Instant) -> Vec<Span<'static>> {
-    let on = (t0.elapsed().as_millis() / 600) % 2 == 0;
-    vec![Span::styled(if on { " ◆ " } else { " ◇ " }, bold(AMBER)), Span::styled("PC-LINK ", bold(TEXT))]
+#[cfg(not(windows))]
+pub fn paste() -> Option<String> {
+    None
 }
 
-pub fn spinner(t0: Instant) -> &'static str {
-    const F: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-    F[(t0.elapsed().as_millis() / 80) as usize % F.len()]
-}
-
-/// Horizontal meter: label, bar, value. Color shifts with load.
-pub fn meter(label: &str, ratio: f64, value: String, width: u16) -> Line<'static> {
-    let ratio = ratio.clamp(0.0, 1.0);
-    let label_w = 5usize;
-    let val_w = value.chars().count() + 1;
-    let bar_w = (width as usize).saturating_sub(label_w + val_w + 1).max(4);
-    let filled = (ratio * bar_w as f64).round() as usize;
-    let col = if ratio > 0.85 { BAD } else if ratio > 0.6 { AMBER } else { TEAL };
-    Line::from(vec![
-        Span::styled(format!("{label:<label_w$}"), st(DIM)),
-        Span::styled("━".repeat(filled), st(col)),
-        Span::styled("━".repeat(bar_w - filled), st(LINE)),
-        Span::styled(format!(" {value}"), st(TEXT)),
-    ])
-}
-
-pub fn rate(bps: u64) -> String {
-    format!("{}/s", crate::common::human_bytes(bps))
-}
-
-/// Copy text to the system clipboard (best effort).
-pub fn copy(text: &str) -> bool {
-    use std::io::Write;
-    let cands: &[&[&str]] = if cfg!(windows) {
-        &[&["clip.exe"]]
-    } else if cfg!(target_os = "macos") {
-        &[&["pbcopy"]]
-    } else {
-        &[&["wl-copy"], &["xclip", "-selection", "clipboard"], &["xsel", "-b"]]
-    };
-    for c in cands {
-        if let Ok(mut ch) = std::process::Command::new(c[0]).args(&c[1..]).stdin(std::process::Stdio::piped()).spawn() {
-            if let Some(mut i) = ch.stdin.take() {
-                let _ = i.write_all(text.as_bytes());
-            }
-            if ch.wait().map(|s| s.success()).unwrap_or(false) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Enter full-screen mode (alt screen, raw, mouse, bracketed paste); restored on drop/panic.
 pub struct Tui {
-    pub term: ratatui::DefaultTerminal,
+    pub t: ratatui::DefaultTerminal,
 }
 impl Tui {
-    pub fn enter() -> Self {
-        let term = ratatui::init();
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste, crossterm::event::EnableMouseCapture);
-        Tui { term }
+    pub fn enter() -> anyhow::Result<Self> {
+        let t = ratatui::try_init()?;
+        // Separate calls: the old Windows console supports the mouse but not bracketed paste.
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle("PC-Link"));
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableMouseCapture);
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
+        Ok(Tui { t })
     }
 }
 impl Drop for Tui {
     fn drop(&mut self) {
-        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste, crossterm::event::DisableMouseCapture);
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
+        let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
         ratatui::restore();
     }
 }

@@ -1,0 +1,557 @@
+//! Client side, in the background: one warm encrypted connection per code, the drives, and a local
+//! door used by the panel, the terminal and `pclink <command>`. That is why commands start instantly.
+
+use crate::common::*;
+use crate::transport::*;
+use crate::{mount, proxy};
+use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::watch;
+
+fn log(lvl: &str, m: impl AsRef<str>) {
+    crate::common::log("client", lvl, m.as_ref());
+}
+
+/// A code the user gave once. `on` = connect it whenever the agent runs.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saved {
+    pub code: String,
+    pub name: String,
+    pub on: bool,
+    pub drives: bool,
+}
+
+pub fn saved() -> Vec<Saved> {
+    load_json("pcs.json").unwrap_or_default()
+}
+
+#[derive(Serialize, Deserialize)]
+struct Door {
+    pid: u32,
+    port: u16,
+    token: String,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Req {
+    pub token: String,
+    pub op: String,
+    pub code: String,
+    /// PC name, or a link id for `remove`.
+    pub pc: String,
+    pub drives: bool,
+    /// Folder the command was typed in: on a mounted drive, it runs in the same remote folder.
+    pub local_cwd: String,
+    pub head: Head,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Drive {
+    pub pc: String,
+    pub share: usize,
+    pub name: String,
+    pub letter: Option<char>,
+    pub error: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LinkInfo {
+    pub id: String,
+    pub name: String,
+    pub code: String,
+    pub on: bool,
+    pub online: bool,
+    pub message: String,
+    pub route: String,
+    pub ms: u64,
+    pub pcs: Vec<Pc>,
+    pub drives: Vec<Drive>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub links: Vec<LinkInfo>,
+    pub up: u64,
+    pub down: u64,
+}
+
+struct Mounted {
+    info: Drive,
+    proxy: Option<Arc<proxy::Proxy>>,
+}
+
+struct Conn {
+    link: Link,
+    want_drives: bool,
+    info: Mutex<LinkInfo>,
+    mux: watch::Sender<Option<Mux>>,
+    drives: Mutex<BTreeMap<(String, String), Mounted>>,
+    stop: watch::Sender<bool>,
+}
+
+struct Agent {
+    conns: Mutex<Vec<Arc<Conn>>>,
+    mounting: tokio::sync::Mutex<()>,
+    stop: watch::Sender<bool>,
+}
+
+impl Conn {
+    fn line(&self) -> String {
+        let i = self.info.lock();
+        format!("{} : {}", i.name, i.message)
+    }
+    /// The live connection; waits for it when it is being (re)established.
+    async fn mux(&self, wait: u64) -> Result<Mux> {
+        let mut r = self.mux.subscribe();
+        let m = tokio::time::timeout(Duration::from_secs(wait), r.wait_for(|m| m.as_ref().is_some_and(|m| !m.is_dead()))).await;
+        match m {
+            Ok(Ok(m)) => Ok(m.clone().unwrap()),
+            _ => bail!("{}", self.line()),
+        }
+    }
+}
+
+impl Agent {
+    fn save(&self) {
+        let mut v = saved();
+        for c in self.conns.lock().iter() {
+            let i = c.info.lock();
+            let s = Saved { code: i.code.clone(), name: i.name.clone(), on: true, drives: c.want_drives };
+            let id = c.link.id();
+            match v.iter_mut().find(|s| Link::decode(&s.code).is_ok_and(|l| l.id() == id)) {
+                Some(x) => *x = s,
+                None => v.insert(0, s),
+            }
+        }
+        save_json("pcs.json", &v);
+    }
+
+    fn add(self: &Arc<Self>, code: &str, name: &str, drives: bool) -> Result<String> {
+        let link = Link::decode(code)?;
+        let id = link.id();
+        let old = self.conns.lock().iter().find(|c| c.link.id() == id).cloned();
+        if let Some(o) = old {
+            if o.link == link && o.want_drives == drives {
+                return Ok(id);
+            }
+            self.drop_conn(&o);
+        }
+        let c = Arc::new(Conn {
+            info: Mutex::new(LinkInfo { id: id.clone(), name: if name.is_empty() { "nouveau PC".into() } else { name.into() }, code: link.encode(), on: true, message: "connexion".into(), ..Default::default() }),
+            link,
+            want_drives: drives,
+            mux: watch::channel(None).0,
+            drives: Default::default(),
+            stop: watch::channel(false).0,
+        });
+        self.conns.lock().push(c.clone());
+        tokio::spawn(self.clone().keep(c));
+        self.save();
+        Ok(id)
+    }
+
+    /// The PC got a new code: its previous, refused entry is of no use any more.
+    fn forget_old_code(self: &Arc<Self>, c: &Arc<Conn>) {
+        let (id, name) = (c.link.id(), c.info.lock().name.clone());
+        let old: Vec<_> = self.conns.lock().iter().filter(|o| o.link.id() != id && { let i = o.info.lock(); i.name == name && i.message.contains("refusé") }).cloned().collect();
+        let gone: Vec<String> = old.iter().map(|o| o.link.id()).collect();
+        for o in old {
+            self.drop_conn(&o);
+        }
+        let mut v = saved();
+        v.retain(|s| s.name != name || Link::decode(&s.code).is_ok_and(|l| l.id() == id || (s.on && !gone.contains(&l.id()))));
+        save_json("pcs.json", &v);
+    }
+
+    fn drop_conn(&self, c: &Arc<Conn>) {
+        c.stop.send_replace(true);
+        if let Some(m) = c.mux.borrow().as_ref() {
+            m.close();
+        }
+        for (_, d) in std::mem::take(&mut *c.drives.lock()) {
+            if let Some(p) = d.proxy {
+                p.stop();
+            }
+            if let Some(l) = d.info.letter {
+                mount::unmount(l);
+            }
+        }
+        self.conns.lock().retain(|x| !Arc::ptr_eq(x, c));
+    }
+
+    /// Life of one code: connect, watch, reconnect.
+    async fn keep(self: Arc<Self>, c: Arc<Conn>) {
+        let mut stop = c.stop.subscribe();
+        let mut wait = 1;
+        let mut last = String::new();
+        loop {
+            let hello = Hello { node: false, name: host_name() };
+            let r = tokio::select! { r = dial(&c.link, &hello) => r, _ = stop.wait_for(|s| *s) => return };
+            match r {
+                Ok((ns, route)) => {
+                    wait = 1;
+                    last.clear();
+                    let m = Mux::new(ns, true, |_| {});
+                    {
+                        let mut i = c.info.lock();
+                        i.route = route.into();
+                        i.message = format!("en ligne ({route})");
+                    }
+                    self.watch(&c, &m).await;
+                    c.mux.send_replace(None);
+                    c.info.lock().online = false;
+                    if *c.stop.borrow() {
+                        return;
+                    }
+                    c.info.lock().message = "connexion perdue, nouvel essai".into();
+                    log("WARN", format!("{} : connexion perdue", c.info.lock().name));
+                }
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    if e != last {
+                        log("WARN", format!("{} : {e}", c.info.lock().name));
+                        last = e.clone();
+                    }
+                    if e.contains("code refusé") {
+                        wait = 15;
+                    }
+                    c.info.lock().message = e;
+                }
+            }
+            tokio::select! { _ = tokio::time::sleep(Duration::from_secs(wait)) => {}, _ = stop.wait_for(|s| *s) => return }
+            wait = (wait * 2).min(10);
+        }
+    }
+
+    async fn watch(self: &Arc<Self>, c: &Arc<Conn>, m: &Mux) {
+        let mut fails = 0;
+        let mut first = true;
+        while !m.is_dead() {
+            let t = Instant::now();
+            let r = async { anyhow::Ok(serde_json::from_value::<Vec<Pc>>(tokio::time::timeout(Duration::from_secs(8), async { ask(m.open(&Head { op: "pcs".into(), ..Default::default() }).await?).await }).await??)?) }.await;
+            match r {
+                Ok(pcs) => {
+                    fails = 0;
+                    {
+                        let mut i = c.info.lock();
+                        i.ms = t.elapsed().as_millis() as u64;
+                        i.online = true;
+                        if let Some(p) = pcs.first() {
+                            i.name = p.name.clone();
+                        }
+                        i.pcs = pcs.clone();
+                    }
+                    if first {
+                        first = false;
+                        c.mux.send_replace(Some(m.clone()));
+                        log("OK", c.line());
+                        self.save();
+                        self.forget_old_code(c);
+                    }
+                    if c.want_drives {
+                        let missing = pcs.iter().any(|p| p.shares.iter().any(|s| !c.drives.lock().contains_key(&(p.name.clone(), s.name.clone()))));
+                        if missing {
+                            tokio::spawn(self.clone().mount_all(c.clone(), pcs));
+                        }
+                    }
+                }
+                Err(_) => {
+                    fails += 1;
+                    if fails >= 2 {
+                        m.close();
+                    }
+                }
+            }
+            tokio::select! { _ = m.closed() => {}, _ = tokio::time::sleep(Duration::from_secs(2)) => {} }
+        }
+    }
+
+    async fn mount_all(self: Arc<Self>, c: Arc<Conn>, pcs: Vec<Pc>) {
+        let _one = self.mounting.lock().await;
+        for p in &pcs {
+            for (i, s) in p.shares.iter().enumerate() {
+                let key = (p.name.clone(), s.name.clone());
+                if c.drives.lock().contains_key(&key) || *c.stop.borrow() {
+                    continue;
+                }
+                let (c2, pc) = (Arc::downgrade(&c), p.name.clone());
+                let open: proxy::Open = Arc::new(move || {
+                    let (c2, pc) = (c2.clone(), pc.clone());
+                    Box::pin(async move {
+                        let m = c2.upgrade().context("fermé")?.mux(15).await?;
+                        m.open(&Head { to: pc, op: "dav".into(), share: Some(i), ..Default::default() }).await
+                    })
+                });
+                let mut info = Drive { pc: p.name.clone(), share: i, name: s.name.clone(), ..Default::default() };
+                let px = proxy::start(open).await;
+                // The same disk gets the same letter back.
+                let mut letters: BTreeMap<String, char> = load_json("letters.json").unwrap_or_default();
+                let tag = format!("{}/{}", key.0, key.1);
+                let r = match &px {
+                    Ok(px) => {
+                        let (unc, label, pref) = (px.unc(), format!("{} ({})", s.name, p.name), letters.get(&tag).copied());
+                        tokio::task::spawn_blocking(move || {
+                            let l = mount::free_letter(pref)?;
+                            mount::mount(l, &unc, &label).map(|_| l)
+                        })
+                        .await
+                        .unwrap_or_else(|e| Err(e.into()))
+                    }
+                    Err(e) => Err(anyhow::anyhow!("{e:#}")),
+                };
+                match r {
+                    Ok(l) => {
+                        info.letter = Some(l);
+                        letters.insert(tag.clone(), l);
+                        save_json("letters.json", &letters);
+                        log("OK", format!("{l}: = {tag}"));
+                        if *c.stop.borrow() {
+                            mount::unmount(l); // disconnected meanwhile
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        info.error = format!("{e:#}");
+                        log("WARN", format!("{tag} : {e:#}"));
+                    }
+                }
+                c.drives.lock().insert(key, Mounted { info, proxy: px.ok() });
+            }
+        }
+    }
+
+    fn state(&self) -> State {
+        let mut links: Vec<LinkInfo> = self
+            .conns
+            .lock()
+            .iter()
+            .map(|c| {
+                let mut i = c.info.lock().clone();
+                i.drives = c.drives.lock().values().map(|d| d.info.clone()).collect();
+                i
+            })
+            .collect();
+        for s in saved() {
+            if let Ok(l) = Link::decode(&s.code) {
+                let id = l.id();
+                if !links.iter().any(|x| x.id == id) {
+                    links.push(LinkInfo { id, name: s.name, code: s.code, message: "déconnecté".into(), ..Default::default() });
+                }
+            }
+        }
+        State { links, up: proxy::UP.load(Relaxed), down: proxy::DOWN.load(Relaxed) }
+    }
+
+    /// Which PC a request is for: named, else the drive it was typed on, else the first with a terminal.
+    async fn route(&self, r: &Req) -> Result<(Arc<Conn>, Head)> {
+        let conns = self.conns.lock().clone();
+        if conns.is_empty() {
+            bail!("aucun PC connecté : pclink connect <code>");
+        }
+        let mut h = r.head.clone();
+        let mut cwd = r.local_cwd.chars();
+        let letter = if r.pc.is_empty() && h.cwd.is_empty() { cwd.next().map(|c| c.to_ascii_uppercase()).filter(|_| cwd.next() == Some(':')) } else { None };
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            for c in &conns {
+                let i = c.info.lock().clone();
+                if !i.online {
+                    continue;
+                }
+                if let Some(d) = letter.and_then(|l| c.drives.lock().values().find(|d| d.info.letter == Some(l)).map(|d| d.info.clone())) {
+                    if i.pcs.iter().any(|p| p.name == d.pc && p.terminal) {
+                        h.to = d.pc;
+                        h.share = Some(d.share);
+                        h.cwd = r.local_cwd[2..].trim_start_matches('\\').into();
+                        return Ok((c.clone(), h));
+                    }
+                }
+                if !r.pc.is_empty() {
+                    if let Some(p) = i.pcs.iter().find(|p| p.name.eq_ignore_ascii_case(&r.pc)) {
+                        h.to = p.name.clone();
+                        return Ok((c.clone(), h));
+                    }
+                }
+            }
+            if r.pc.is_empty() {
+                for c in &conns {
+                    let i = c.info.lock().clone();
+                    if let Some(p) = i.pcs.iter().find(|p| i.online && p.terminal) {
+                        h.to = p.name.clone();
+                        return Ok((c.clone(), h));
+                    }
+                }
+            }
+            // Still connecting (just started, or the link dropped): give it a moment.
+            let trying = conns.iter().any(|c| {
+                let i = c.info.lock();
+                !i.online && !i.message.contains("refusé")
+            });
+            if !trying || Instant::now() > end {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        if !r.pc.is_empty() {
+            let names: Vec<String> = conns.iter().flat_map(|c| c.info.lock().pcs.iter().map(|p| p.name.clone()).collect::<Vec<_>>()).collect();
+            bail!("{} introuvable (PC connectés : {})", r.pc, names.join(", "));
+        }
+        let m: Vec<String> = conns.iter().filter(|c| !c.info.lock().online).map(|c| c.line()).collect();
+        bail!("{}", if m.is_empty() { "aucun PC connecté ne partage son terminal".into() } else { m.join(" / ") })
+    }
+
+    async fn serve(self: Arc<Self>, s: TcpStream, token: String) -> Result<()> {
+        let _ = s.set_nodelay(true);
+        let mut s = BufReader::new(s);
+        let r: Req = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(5), read_line(&mut s)).await??)?;
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(r.token.as_bytes(), token.as_bytes())) {
+            bail!("jeton refusé");
+        }
+        let a: Result<Value> = match r.op.as_str() {
+            "open" => {
+                let t = async {
+                    let (c, h) = self.route(&r).await?;
+                    c.mux(20).await?.open(&h).await
+                }
+                .await;
+                match t {
+                    Ok(mut t) => {
+                        s.write_all(b"{}\n").await?;
+                        let _ = tokio::io::copy_bidirectional_with_sizes(&mut s, &mut t, 64 * 1024, 64 * 1024).await;
+                        return Ok(());
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            "state" => Ok(json!(self.state())),
+            "add" => self.add(&r.code, &saved().iter().find(|s| s.code == r.code).map(|s| s.name.clone()).unwrap_or_default(), r.drives).map(|id| json!({ "id": id })),
+            "remove" | "forget" => {
+                let c = self.conns.lock().iter().find(|c| r.pc.is_empty() || c.link.id() == r.pc || c.info.lock().name.eq_ignore_ascii_case(&r.pc)).cloned();
+                if let Some(c) = &c {
+                    let (a, c) = (self.clone(), c.clone());
+                    tokio::task::spawn_blocking(move || a.drop_conn(&c)).await?;
+                }
+                let mut v = saved();
+                let hit = |s: &Saved| r.pc.is_empty() || s.name.eq_ignore_ascii_case(&r.pc) || Link::decode(&s.code).is_ok_and(|l| l.id() == r.pc);
+                if r.op == "forget" { v.retain(|s| !hit(s)) } else { v.iter_mut().filter(|s| hit(s)).for_each(|s| s.on = false) }
+                save_json("pcs.json", &v);
+                Ok(json!({}))
+            }
+            "stop" => {
+                self.stop.send_replace(true);
+                Ok(json!({}))
+            }
+            _ => Ok(json!({"err": "opération inconnue"})),
+        };
+        let a = a.unwrap_or_else(|e| json!({ "err": format!("{e:#}") }));
+        s.write_all(format!("{a}\n").as_bytes()).await?;
+        s.shutdown().await?;
+        Ok(())
+    }
+}
+
+pub async fn run() -> Result<()> {
+    if call(Req { op: "state".into(), ..Default::default() }).await.is_ok() {
+        return Ok(()); // already running
+    }
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let token = hex(&random::<32>());
+    let ag = Arc::new(Agent { conns: Default::default(), mounting: Default::default(), stop: watch::channel(false).0 });
+    for s in saved().into_iter().filter(|s| s.on) {
+        let _ = ag.add(&s.code, &s.name, s.drives);
+    }
+    save_json("agent.json", &Door { pid: std::process::id(), port: l.local_addr()?.port(), token: token.clone() });
+    std::thread::spawn(mount::clean_stale);
+    log("INFO", format!("PC-Link {VERSION} : agent prêt"));
+    let mut stop = ag.stop.subscribe();
+    loop {
+        tokio::select! {
+            r = l.accept() => if let Ok((s, _)) = r {
+                let (a, t) = (ag.clone(), token.clone());
+                tokio::spawn(async move { let _ = a.serve(s, t).await; });
+            },
+            _ = stop.wait_for(|s| *s) => break,
+            _ = tokio::signal::ctrl_c() => break,
+        }
+    }
+    let _ = std::fs::remove_file(state_dir().join("agent.json"));
+    let conns = ag.conns.lock().clone();
+    for c in conns {
+        ag.drop_conn(&c);
+    }
+    log("INFO", "agent arrêté");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ callers
+
+async fn door(mut r: Req) -> Result<BufReader<TcpStream>> {
+    let d: Door = load_json("agent.json").context("agent arrêté")?;
+    let s = tokio::time::timeout(Duration::from_secs(1), TcpStream::connect(("127.0.0.1", d.port))).await??;
+    let _ = s.set_nodelay(true);
+    r.token = d.token;
+    let mut s = BufReader::new(s);
+    let mut l = serde_json::to_vec(&r)?;
+    l.push(b'\n');
+    s.write_all(&l).await?;
+    Ok(s)
+}
+
+/// One request to the running agent.
+pub async fn call(r: Req) -> Result<Value> {
+    ask(door(r).await?).await
+}
+
+/// The agent's state, without starting it (saved PCs are listed as disconnected).
+pub async fn state() -> State {
+    match call(Req { op: "state".into(), ..Default::default() }).await {
+        Ok(v) => serde_json::from_value(v).unwrap_or_default(),
+        Err(_) => State {
+            links: saved()
+                .into_iter()
+                .filter_map(|s| Some(LinkInfo { id: Link::decode(&s.code).ok()?.id(), name: s.name, code: s.code, message: "déconnecté".into(), ..Default::default() }))
+                .collect(),
+            ..Default::default()
+        },
+    }
+}
+
+pub async fn ensure() -> Result<()> {
+    if call(Req { op: "state".into(), ..Default::default() }).await.is_ok() {
+        return Ok(());
+    }
+    crate::manage::spawn_background(&["agent"])?;
+    for _ in 0..250 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        if call(Req { op: "state".into(), ..Default::default() }).await.is_ok() {
+            return Ok(());
+        }
+    }
+    bail!("l'agent PC-Link ne démarre pas (voir pclink logs)")
+}
+
+/// Stream to a remote PC through the agent.
+pub async fn open(pc: &str, head: Head) -> Result<BoxIo> {
+    ensure().await?;
+    let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
+    let mut s = door(Req { op: "open".into(), pc: pc.into(), local_cwd: cwd, head, ..Default::default() }).await?;
+    let v: Value = serde_json::from_str(&read_line(&mut s).await?)?;
+    if let Some(e) = v.get("err").and_then(|e| e.as_str()) {
+        bail!("{e}");
+    }
+    Ok(Box::new(s))
+}

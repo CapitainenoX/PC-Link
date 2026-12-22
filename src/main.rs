@@ -1,454 +1,446 @@
-//! PC-Link — use a remote computer as if it were a drive plugged next to you.
+//! PC-Link — use remote computers as if they were plugged into this one.
 //!
-//!   pclink serve [DIR]        share DIR (default: current dir) through a Cloudflare tunnel
-//!   pclink connect <CODE>     mount it as a drive + open remote terminals
-//!   pclink exec -- <cmd>      run one command remotely (for scripts and AI agents)
-//!   pclink shell              raw remote shell in the current console
+//!   pclink                 the panel
+//!   pclink terminal        terminals of the connected PCs
+//!   pclink <command>       run it on the connected PC (scripts, AI agents)
 
+mod agent;
+mod cli;
 mod common;
+mod console;
+mod lan;
+mod manage;
 mod mount;
 mod proxy;
-mod remote;
+mod pty;
 mod server;
+mod transport;
 mod tunnel;
 mod ui;
+mod update;
 
 use anyhow::{Context, Result, bail};
-use common::{Link, Session};
-use std::io::{IsTerminal, Write};
-use std::sync::Arc;
-use std::time::Duration;
+use common::*;
+use server::Config;
+use std::io::IsTerminal;
+use std::time::{Duration, Instant};
 
-const HELP: &str = "\
-\x1b[1;38;2;255;181;46m◆ PC-LINK\x1b[0m  ton PC, ailleurs — comme un disque branché à côté
+const HELP: &str = r#"PC-LINK : tes autres PC, comme s'ils étaient branchés à celui-ci.
 
-\x1b[1mSur la machine à partager\x1b[0m
-  pclink serve [DOSSIER]           partage le dossier (défaut : dossier courant)
-      --no-tunnel                  pas de Cloudflare (test local)      --lan   écoute sur le réseau local
-      --port N   --shell \"bash\"    --headless (sans interface, pour un service)
+  pclink                          ouvre le panel (flèches + Entrée)
+  pclink terminal [PC]            terminaux du PC connecté, avec onglets
+  pclink <commande>               exécute la commande sur le PC connecté
 
-\x1b[1mSur ton PC\x1b[0m
-  pclink connect <CODE>            monte le disque + terminaux distants
-      --drive Z                    lettre voulue      --no-mount   terminaux seulement      --headless
-  pclink exec [--cwd D] -- <cmd>   lance une commande là-bas (code retour conservé) — idéal pour les agents IA
-  pclink shell [ID]                shell distant brut ici (ID = rejoindre un terminal existant)
-  pclink sessions | kill ID        terminaux vivants sur le serveur (partagés, persistants)
-  pclink status | disconnect       session active / démonter
-  pclink setup                     (Windows, une fois, admin) gros fichiers > 50 Mo + WebClient auto
+EXÉCUTER (scripts, agents IA)
+  pclink cargo build              sortie en direct, vrai code de retour
+  pclink "Get-Process | select -First 5"      PowerShell : mets la ligne entre guillemets
+  pclink exec [options] -- <commande>         si la commande porte le nom d'une commande pclink
+      --pc NOM       choisir le PC            --cmd          utiliser CMD au lieu de PowerShell
+      --cwd DOSSIER  dossier là-bas           --timeout N    arrêter après N secondes (code 124)
+  Depuis un disque monté (Z:\projet), la commande s'exécute dans le même dossier là-bas.
+  Code 255 = PC-Link n'a pas pu exécuter la commande.
 
-  Le code peut aussi venir de --code CODE ou de la variable PCLINK_CODE.
-";
+TERMINAUX OUVERTS (y compris ceux ouverts là-bas par quelqu'un d'autre)
+  pclink terminals                liste, ex. « w4242  PC  Minecraft server »
+  pclink screen w4242             affiche son écran
+  pclink type w4242 say bonjour   y tape une ligne, puis affiche l'écran
+
+AGENTS IA
+  pclink ai                       mode d'emploi à donner à une IA
+  pclink ai --settings            réglage à coller pour le mode auto de Claude Code
+
+FICHIERS
+  pclink put FICHIER [DEST]       envoyer      pclink get FICHIER [DEST]    recevoir
+  Les dossiers partagés sont aussi montés en disques (Z:, Y:...).
+
+SE CONNECTER
+  pclink connect CODE [CODE...]   connecte et monte les disques (reste actif en arrière-plan)
+  pclink disconnect [PC]          pclink status [--json]
+  pclink find                     PC du réseau local ; pclink find NOM = récupérer son code
+
+PARTAGER CE PC
+  pclink share [DOSSIER...]       partage le terminal et ces dossiers, puis affiche le code
+      --files        fichiers seulement       --terminal     terminal seulement
+      --lan          réseau local seulement   --join CODE    ajouter ce PC au groupe d'un autre
+  pclink code [--new]             afficher le code / le changer
+  pclink stop                     arrêter le partage
+
+PC-LINK
+  pclink install | uninstall      pclink update               pclink autostart on|off
+  pclink setup                    pclink logs [N]             pclink version
+
+  PCLINK_CODE=... ou --code CODE : utiliser un code sans l'enregistrer.
+"#;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("runtime");
+    #[allow(deprecated)] // ring builds for Windows 7; the traffic itself is protected by Noise
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    // One-shot commands need no thread pool: they start faster without it.
+    let heavy = matches!(args.first().map(|s| s.as_str()), None | Some("serve" | "agent" | "terminal" | "panel" | "t"));
+    let mut b = if heavy { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
+    let rt = b.enable_all().build().expect("runtime");
     let code = match run(&rt, args) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("\x1b[38;2;255;120;112m✕\x1b[0m {e:#}");
-            1
+            eprintln!("pclink : {e:#}");
+            255
         }
     };
-    rt.shutdown_timeout(Duration::from_millis(300));
+    rt.shutdown_background();
     std::process::exit(code);
 }
 
-struct Args {
-    pos: Vec<String>,
-    flags: Vec<(String, Option<String>)>,
+/// Options before the first plain word; the rest is left exactly as typed.
+struct Opts {
+    flags: Vec<(String, String)>,
     rest: Vec<String>,
 }
-
-const VALUED: [&str; 6] = ["--port", "--shell", "--drive", "--code", "--cwd", "--root"];
-
-fn parse(args: Vec<String>) -> Args {
-    let mut a = Args { pos: vec![], flags: vec![], rest: vec![] };
-    let mut it = args.into_iter();
-    while let Some(x) = it.next() {
-        if x == "--" {
-            a.rest = it.collect();
-            break;
-        } else if let Some((k, v)) = x.split_once('=').filter(|_| x.starts_with("--")) {
-            a.flags.push((k.into(), Some(v.into())));
-        } else if VALUED.contains(&x.as_str()) {
-            a.flags.push((x, it.next()));
-        } else if x.starts_with("--") || (x.starts_with('-') && x.len() == 2) {
-            a.flags.push((x, None));
-        } else {
-            a.pos.push(x);
+impl Opts {
+    fn parse(args: &[String], valued: &[&str], stop_at_word: bool) -> Result<Opts> {
+        let mut o = Opts { flags: vec![], rest: vec![] };
+        let mut i = args.iter();
+        while let Some(a) = i.next() {
+            if a == "--" {
+                o.rest.extend(i.cloned());
+                break;
+            }
+            if let Some(f) = a.strip_prefix("--") {
+                let (k, v) = f.split_once('=').map(|(k, v)| (k, Some(v.to_string()))).unwrap_or((f, None));
+                let v = match v {
+                    Some(v) => v,
+                    None if valued.contains(&k) => i.next().cloned().with_context(|| format!("--{k} attend une valeur"))?,
+                    None => String::new(),
+                };
+                o.flags.push((k.into(), v));
+            } else {
+                o.rest.push(a.clone());
+                if stop_at_word {
+                    o.rest.extend(i.cloned());
+                    break;
+                }
+            }
         }
+        Ok(o)
     }
-    a
+    fn has(&self, k: &str) -> bool {
+        self.flags.iter().any(|f| f.0 == k)
+    }
+    fn get(&self, k: &str) -> String {
+        self.flags.iter().find(|f| f.0 == k).map(|f| f.1.clone()).unwrap_or_default()
+    }
+    fn code(&self) -> String {
+        if self.has("code") { self.get("code") } else { std::env::var("PCLINK_CODE").unwrap_or_default() }
+    }
 }
 
-impl Args {
-    fn has(&self, f: &str) -> bool {
-        self.flags.iter().any(|(k, _)| k == f)
+/// Rebuild the command line: one argument is taken as is, several keep their spaces quoted.
+fn command_line(v: &[String]) -> String {
+    if let [one] = v {
+        return one.clone();
     }
-    fn val(&self, f: &str) -> Option<String> {
-        self.flags.iter().find(|(k, _)| k == f).and_then(|(_, v)| v.clone())
+    v.iter().map(|a| if a.is_empty() || (a.contains(char::is_whitespace) && !a.contains('"')) { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ")
+}
+
+const VALUED: [&str; 6] = ["pc", "host", "code", "cwd", "timeout", "join"];
+
+fn exec(rt: &tokio::runtime::Runtime, args: &[String]) -> Result<i32> {
+    let o = Opts::parse(args, &VALUED, true)?;
+    let known = ["pc", "host", "code", "cwd", "timeout", "cmd"];
+    if let Some(f) = o.flags.iter().find(|f| !known.contains(&f.0.as_str())) {
+        bail!("option inconnue : --{} (voir pclink help)", f.0);
     }
+    if o.rest.is_empty() {
+        bail!("quelle commande ? exemple : pclink exec -- hostname");
+    }
+    let pc = if o.has("host") { o.get("host") } else { o.get("pc") };
+    let h = Head { op: "exec".into(), cmd: command_line(&o.rest), cwd: o.get("cwd"), shell: if o.has("cmd") { "cmd".into() } else { String::new() }, ..Default::default() };
+    rt.block_on(cli::exec(&o.code(), &pc, h, o.get("timeout").parse().unwrap_or(0)))
 }
 
 fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
-    let mut a = parse(args);
-    if a.pos.is_empty() && a.rest.is_empty() && !a.has("-h") && !a.has("--help") && std::io::stdin().is_terminal() {
-        return menu(rt);
-    }
-    if a.pos.is_empty() {
-        print!("{HELP}");
+    let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let Some(cmd) = args.first().cloned() else {
+        if tty {
+            ui::panel::run(rt.handle(), 0)?;
+        } else {
+            print!("{HELP}");
+        }
         return Ok(0);
-    }
-    let cmd = a.pos.remove(0);
-    let link_from = |a: &Args, p: Option<String>| -> Result<Link> {
-        let l = link_from(a, p)?;
-        rt.block_on(common::prepare_dns(&l));
-        Ok(l)
     };
+    let rest = &args[1..];
     match cmd.as_str() {
-        "serve" | "server" | "share" => serve(rt, &a),
-        "connect" | "c" => {
-            let link = link_from(&a, a.pos.first().cloned())?;
-            connect(rt, link, &a)
-        }
-        "exec" | "x" => {
-            let link = link_from(&a, None)?;
-            let mut cmdline = a.rest.clone();
-            if cmdline.is_empty() {
-                cmdline = a.pos.clone();
+        "help" | "--help" | "-h" | "/?" => print!("{HELP}"),
+        "version" | "--version" | "-V" => println!("pclink {VERSION}"),
+        "panel" | "dashboard" => ui::panel::run(rt.handle(), 0)?,
+        "terminal" | "t" => {
+            if !tty {
+                bail!("le terminal s'ouvre dans une vraie console. Pour un script : pclink <commande>");
             }
-            if cmdline.is_empty() {
-                bail!("usage : pclink exec -- <commande>");
-            }
-            let cwd = a.val("--cwd").unwrap_or_else(|| Session::load().map(|s| remote::remote_cwd(&s)).unwrap_or_default());
-            rt.block_on(remote::exec(link, cmdline.join(" "), cwd))
+            let mut t = ui::Tui::enter()?;
+            ui::shell::run(rt.handle(), &mut t, rest.first().map(|s| s.as_str()).unwrap_or(""))?;
         }
-        "shell" | "sh" | "attach" => {
-            let link = link_from(&a, None)?;
-            let cwd = Session::load().map(|s| remote::remote_cwd(&s)).unwrap_or_default();
-            let attach = a.pos.first().and_then(|x| x.trim_start_matches('#').parse().ok());
-            shell(rt, link, attach, cwd)
+        "exec" | "run" => return exec(rt, rest),
+        "put" | "get" => {
+            let o = Opts::parse(rest, &VALUED, false)?;
+            let src = o.rest.first().with_context(|| format!("usage : pclink {cmd} FICHIER [DESTINATION]"))?.clone();
+            let base = src.rsplit(['\\', '/']).next().unwrap_or(&src).to_string();
+            let m = if cmd == "put" {
+                let dst = o.rest.get(1).cloned().unwrap_or(base.clone());
+                let dst = if dst.ends_with(['\\', '/']) { format!("{dst}{base}") } else { dst };
+                rt.block_on(cli::upload(&o.code(), &o.get("pc"), &src, &dst))?
+            } else {
+                rt.block_on(cli::download(&o.code(), &o.get("pc"), &src, o.rest.get(1).map(|s| s.as_str()).unwrap_or(".")))?
+            };
+            println!("{m}");
         }
-        "sessions" | "ls" | "terminals" => {
-            let link = link_from(&a, None)?;
-            let l = rt.block_on(remote::list_sessions(&common::http_client(), &link))?;
-            if l.is_empty() {
-                println!("aucun terminal ouvert sur le serveur");
-            }
-            for s in l {
-                println!("#{:<4} {:<12} {:>3}x{:<3}  {} client(s)  depuis {} s", s.id, s.title, s.cols, s.rows, s.viewers, s.age);
-            }
-            Ok(0)
-        }
-        "kill" => {
-            let link = link_from(&a, None)?;
-            let id: u64 = a.pos.first().and_then(|x| x.trim_start_matches('#').parse().ok()).context("usage : pclink kill <id>")?;
-            rt.block_on(remote::kill_session(&common::http_client(), &link, id))?;
-            Ok(0)
-        }
-        "status" => {
-            match Session::load() {
-                Some(s) => {
-                    let info = rt.block_on(common::fetch_info(&common::http_client(), &s.link));
-                    println!("session : {} → lecteur {}", s.link.base, s.drive.as_deref().unwrap_or("(aucun)"));
-                    match info {
-                        Ok(i) => println!("distant : {} ({}) racine {}", i.host, i.os, i.root),
-                        Err(e) => println!("distant : injoignable ({e})"),
-                    }
+        "watch-console" => console::watch(rest.first().and_then(|p| p.parse().ok()).context("PID ?")?)?,
+        "terminals" | "screen" | "type" => {
+            let o = Opts::parse(rest, &VALUED, true)?;
+            let (code, pc) = (o.code(), o.get("pc"));
+            if cmd == "terminals" {
+                for (p, t) in rt.block_on(cli::terminals(&code))? {
+                    println!("{:<8} {:<16} {}{}", term_name(t.id), p, t.title, if t.foreign { "  (déjà ouvert là-bas)" } else { "" });
                 }
-                None => println!("aucune session active"),
+                return Ok(0);
             }
-            Ok(0)
+            let id = o.rest.first().and_then(|s| term_id(s)).with_context(|| format!("usage : pclink {cmd} NUMÉRO (voir pclink terminals)"))?;
+            let line = (cmd == "type").then(|| command_line(&o.rest[1..]));
+            println!("{}", rt.block_on(cli::screen(&code, &pc, id, line))?);
         }
+        "ai" => {
+            let pcs = rt.block_on(agent::state()).links.iter().flat_map(|l| if l.pcs.is_empty() { vec![l.name.clone()] } else { l.pcs.iter().map(|p| p.name.clone()).collect() }).collect::<Vec<_>>();
+            if rest.iter().any(|a| a == "--settings") {
+                println!("{}", cli::claude_settings(&pcs));
+            } else {
+                println!("{}\nCLAUDE CODE AUTO MODE: the user can paste `pclink ai --settings` into ~/.claude/settings.json.", cli::AI_GUIDE);
+            }
+        }
+        "connect" | "c" => return rt.block_on(connect(&Opts::parse(rest, &VALUED, false)?)),
         "disconnect" => {
-            if let Some(s) = Session::load() {
-                if let Some(d) = s.drive.as_ref().and_then(|d| d.chars().next()) {
-                    mount::unmount(d);
+            let pc = rest.first().cloned().unwrap_or_default();
+            rt.block_on(async {
+                agent::ensure().await?;
+                agent::call(agent::Req { op: "remove".into(), pc: pc.clone(), ..Default::default() }).await?;
+                if pc.is_empty() {
+                    agent::call(agent::Req { op: "stop".into(), ..Default::default() }).await?;
                 }
-                Session::clear();
-                println!("déconnecté");
+                anyhow::Ok(())
+            })?;
+            println!("déconnecté");
+        }
+        "status" => rt.block_on(status(rest.iter().any(|a| a == "--json")))?,
+        "find" => return rt.block_on(find(rest.first().map(|s| s.as_str()))),
+        "share" => return rt.block_on(share(&Opts::parse(rest, &VALUED, false)?)),
+        "serve" => rt.block_on(server::run(Config::load().unwrap_or_default()))?,
+        "agent" => rt.block_on(agent::run())?,
+        "up" => rt.block_on(manage::up())?,
+        "stop" => println!("{}", if rt.block_on(manage::stop_server()) { "partage arrêté" } else { "aucun partage en cours" }),
+        "code" => {
+            let new = rest.iter().any(|a| a == "--new");
+            let c = rt.block_on(async {
+                if new {
+                    let v = server::local(Head { op: "rotate".into(), ..Default::default() }).await?;
+                    return Ok(v["code"].as_str().unwrap_or("").to_string());
+                }
+                let s = server::status().await.context("aucun partage en cours sur ce PC (pclink share)")?;
+                if s.code.is_empty() {
+                    bail!("{} : le code n'est pas encore prêt", s.message);
+                }
+                Ok(s.code)
+            })?;
+            println!("{c}");
+            if tty && ui::copy(&c) {
+                eprintln!("(copié)");
             }
-            Ok(0)
+        }
+        "install" => println!("{}", manage::install()?),
+        "uninstall" => println!("{}", rt.block_on(manage::uninstall())?),
+        "autostart" => {
+            match rest.first().map(|s| s.as_str()) {
+                Some("on") => manage::set_autostart(true)?,
+                Some("off") => manage::set_autostart(false)?,
+                _ => {}
+            }
+            println!("démarrage automatique : {}", if manage::autostart() { "activé" } else { "désactivé" });
         }
         "setup" => {
             mount::setup()?;
-            println!("WebClient configuré (fichiers jusqu'à 4 Go, démarrage auto).");
-            Ok(0)
+            println!("Windows est optimisé");
         }
-        "help" | "-h" | "--help" => {
-            print!("{HELP}");
-            Ok(0)
-        }
-        "version" | "--version" | "-V" => {
-            println!("pclink {}", common::VERSION);
-            Ok(0)
-        }
-        other => bail!("commande inconnue « {other} » — pclink help"),
-    }
-}
-
-/// Double-click friendly: ask what to do.
-fn menu(rt: &tokio::runtime::Runtime) -> Result<i32> {
-    print!("\x1b[1;38;2;255;181;46m◆ PC-LINK\x1b[0m\n\n  \x1b[1m1\x1b[0m  partager ce PC (serveur)\n  \x1b[1m2\x1b[0m  me connecter à un PC (code)\n\n  choix > ");
-    std::io::stdout().flush()?;
-    let mut s = String::new();
-    std::io::stdin().read_line(&mut s)?;
-    let empty = parse(vec![]);
-    match s.trim() {
-        "1" => serve(rt, &empty),
-        "2" => {
-            print!("  colle le code > ");
-            std::io::stdout().flush()?;
-            let mut c = String::new();
-            std::io::stdin().read_line(&mut c)?;
-            let l = Link::decode(&c)?;
-            rt.block_on(common::prepare_dns(&l));
-            connect(rt, l, &empty)
-        }
-        _ => {
-            print!("{HELP}");
-            Ok(0)
-        }
-    }
-}
-
-fn link_from(a: &Args, positional: Option<String>) -> Result<Link> {
-    if let Some(c) = positional.or_else(|| a.val("--code")).or_else(|| std::env::var("PCLINK_CODE").ok()) {
-        return Link::decode(&c);
-    }
-    if let Some(s) = Session::load() {
-        return Ok(s.link);
-    }
-    // On the server machine itself: reuse the code it published.
-    if let Ok(c) = std::fs::read_to_string(common::state_dir().join("server-code.txt")) {
-        return Link::decode(&c);
-    }
-    bail!("pas de session active : lance `pclink connect <code>` ou passe --code")
-}
-
-// ------------------------------------------------------------------ serve
-
-fn serve(rt: &tokio::runtime::Runtime, a: &Args) -> Result<i32> {
-    let root = a.pos.first().cloned().or_else(|| a.val("--root")).map(std::path::PathBuf::from).unwrap_or(std::env::current_dir()?);
-    std::fs::create_dir_all(&root).ok();
-    let root = root.canonicalize().context("dossier introuvable")?;
-    let root = std::path::PathBuf::from(server::strip_verbatim(&root));
-    let shell = a.val("--shell").map(|s| s.split_whitespace().map(String::from).collect()).unwrap_or_else(server::default_shell);
-    let port: u16 = a.val("--port").and_then(|p| p.parse().ok()).unwrap_or(0);
-    let lan = a.has("--lan");
-    let no_tunnel = a.has("--no-tunnel") || lan;
-    let headless = a.has("--headless") || !std::io::stdout().is_terminal();
-
-    let state = server::ServerState::new(root.clone(), common::new_key(), shell);
-    let listener = rt.block_on(server::bind(port, lan))?;
-    let port = listener.local_addr()?.port();
-    rt.spawn(server::serve(listener, state.clone()));
-    state.log(server::Lvl::Info, format!("partage de {}", root.display()));
-
-    let (ttx, trx) = tokio::sync::watch::channel(tunnel::TunnelState::Starting("démarrage…".into()));
-    let mut _child = None;
-    let local_base = if no_tunnel {
-        let ip = if lan { lan_ip().unwrap_or("127.0.0.1".into()) } else { "127.0.0.1".into() };
-        format!("http://{ip}:{port}")
-    } else {
-        let ttx2 = ttx.clone();
-        match rt.block_on(tunnel::start(port, ttx2)) {
-            Ok(c) => _child = Some(c),
-            Err(e) => {
-                let _ = ttx.send(tunnel::TunnelState::Failed(format!("{e:#}")));
+        "update" => match update::check()? {
+            Some(r) => {
+                println!("{}", update::apply(&r)?);
+                rt.block_on(manage::refresh_agent());
+            }
+            None => println!("PC-Link {VERSION} est à jour"),
+        },
+        "logs" => {
+            for (who, l) in read_logs(rest.first().and_then(|n| n.parse().ok()).unwrap_or(40)) {
+                println!("{who:<8} {l}");
             }
         }
-        String::new()
-    };
-
-    if headless {
-        let mut rx = trx.clone();
-        let key = state.key.lock().clone();
-        if !local_base.is_empty() {
-            println!("{}", Link { base: local_base.clone(), key }.encode());
-        } else {
-            rt.block_on(async {
-                loop {
-                    let s = rx.borrow().clone();
-                    match s {
-                        tunnel::TunnelState::Online(u) => {
-                            let code = Link { base: u, key: key.clone() }.encode();
-                            let _ = std::fs::write(common::state_dir().join("server-code.txt"), &code);
-                            println!("{code}");
-                            break;
-                        }
-                        tunnel::TunnelState::Failed(m) => {
-                            eprintln!("tunnel : {m}");
-                            break;
-                        }
-                        _ => {}
-                    }
-                    if rx.changed().await.is_err() {
-                        break;
-                    }
-                }
-            });
-        }
-        std::io::stdout().flush()?;
-        rt.block_on(async { tokio::signal::ctrl_c().await.ok() });
-    } else {
-        ui::server_ui::run(state, trx, local_base)?;
-    }
-    if let Some(mut c) = _child {
-        let _ = c.start_kill();
+        _ => return exec(rt, &args),
     }
     Ok(0)
 }
 
-fn lan_ip() -> Option<String> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    s.connect("1.1.1.1:80").ok()?;
-    Some(s.local_addr().ok()?.ip().to_string())
-}
-
-// ------------------------------------------------------------------ connect
-
-fn connect(rt: &tokio::runtime::Runtime, link: Link, a: &Args) -> Result<i32> {
-    let headless = a.has("--headless") || !std::io::stdout().is_terminal();
-    eprint!("\x1b[38;2;255;181;46m◆\x1b[0m connexion à {} … ", link.base);
-    let client = common::http_client();
-    // A fresh quick tunnel can take a few seconds to resolve: retry briefly.
-    let mut info = Err(anyhow::anyhow!("?"));
-    for i in 0..8 {
-        info = rt.block_on(common::fetch_info(&client, &link));
-        match &info {
-            Ok(_) => break,
-            Err(e) if e.to_string().contains("refusé") => break,
-            _ => std::thread::sleep(Duration::from_millis(500 * (i + 1))),
-        }
+async fn connect(o: &Opts) -> Result<i32> {
+    let mut codes = o.rest.clone();
+    if codes.is_empty() {
+        codes.extend(Some(o.code()).filter(|c| !c.is_empty()));
     }
-    let info = info?;
-    eprintln!("ok — {} ({})", info.host, info.os);
-
-    let proxy = rt.block_on(proxy::start(link.clone()))?;
-    let shared = ui::client_ui::Shared::new(info.clone());
-
-    // Live machine stats + latency.
-    {
-        let (link, shared) = (link.clone(), shared.clone());
-        rt.spawn(async move {
-            let c = common::http_client();
-            loop {
-                let t = std::time::Instant::now();
-                let r = common::fetch_info(&c, &link).await;
-                let ms = t.elapsed().as_millis() as u64;
-                {
-                    let mut s = shared.lock();
-                    s.online = r.is_ok();
-                    if let Ok(i) = r {
-                        s.info = i;
-                        if s.ping.len() >= 240 {
-                            s.ping.pop_front();
+    if codes.is_empty() {
+        bail!("usage : pclink connect CODE");
+    }
+    for c in &codes {
+        Link::decode(c)?;
+    }
+    agent::ensure().await?;
+    let mut ids = vec![];
+    for c in &codes {
+        let v = agent::call(agent::Req { op: "add".into(), code: c.clone(), drives: !o.has("no-drive"), ..Default::default() }).await?;
+        ids.push(v["id"].as_str().unwrap_or("").to_string());
+    }
+    // Wait until every PC is online and its drives are there.
+    let t = Instant::now();
+    let mut said = String::new();
+    loop {
+        let s = agent::state().await;
+        let l: Vec<_> = s.links.iter().filter(|l| ids.contains(&l.id)).collect();
+        let done = |l: &agent::LinkInfo| l.message.contains("refusé") || (l.online && (o.has("no-drive") || l.drives.len() >= l.pcs.iter().map(|p| p.shares.len()).sum()));
+        if (l.len() == ids.len() && l.iter().all(|l| done(l))) || t.elapsed() > Duration::from_secs(100) {
+            let mut ok = true;
+            for l in l {
+                if !l.online {
+                    ok = false;
+                    eprintln!("{} : {}", l.name, l.message);
+                    continue;
+                }
+                for p in &l.pcs {
+                    println!("{} : {} ({})", p.name, p.roles(), l.route);
+                    for d in l.drives.iter().filter(|d| d.pc == p.name) {
+                        match d.letter {
+                            Some(c) => println!("  {c}: = {}", d.name),
+                            None => println!("  {} : {}", d.name, d.error),
                         }
-                        s.ping.push_back(ms);
                     }
                 }
-                tokio::time::sleep(Duration::from_secs(2)).await;
             }
-        });
-    }
-
-    // Mount in the background so the workspace opens instantly.
-    let no_mount = a.has("--no-mount");
-    let want = a.val("--drive");
-    let letter = if no_mount { None } else { mount::free_letter(want.as_deref()).ok() };
-    {
-        let shared = shared.clone();
-        let unc = proxy.unc();
-        let label = format!("PC-Link · {}", info.host);
-        std::thread::spawn(move || {
-            let st = match letter {
-                None if no_mount => ui::client_ui::MountState::Failed("montage désactivé (--no-mount)".into()),
-                None => ui::client_ui::MountState::Failed(mount::free_letter(want.as_deref()).err().map(|e| e.to_string()).unwrap_or_default()),
-                Some(l) => match mount::mount(l, &unc, &label) {
-                    Ok(()) => ui::client_ui::MountState::Mounted(l),
-                    Err(e) => ui::client_ui::MountState::Failed(format!("{e:#}")),
-                },
-            };
-            shared.lock().mount = st;
-        });
-    }
-    let session = Session { link: link.clone(), drive: letter.map(|l| l.to_string()), remote_root: info.root.clone(), pid: std::process::id() };
-    session.save()?;
-
-    let r = if headless {
-        loop {
-            std::thread::sleep(Duration::from_millis(200));
-            let s = shared.lock();
-            match &s.mount {
-                ui::client_ui::MountState::Pending => continue,
-                ui::client_ui::MountState::Mounted(l) => println!("monté : {l}:\\  ({}) — Ctrl+C pour démonter", proxy.unc()),
-                ui::client_ui::MountState::Failed(e) => println!("disque : {e}  · WebDAV local : http://127.0.0.1:{}{}/", proxy.port, proxy.prefix),
-            }
-            break;
+            return Ok(if ok { 0 } else { 1 });
         }
-        std::io::stdout().flush()?;
-        rt.block_on(async { tokio::signal::ctrl_c().await.ok() });
-        Ok(())
-    } else {
-        ui::client_ui::run(rt.handle().clone(), link, proxy, shared.clone())
-    };
-
-    if let ui::client_ui::MountState::Mounted(l) = shared.lock().mount {
-        mount::unmount(l);
+        if let Some(m) = l.iter().find(|l| !l.online).map(|l| l.message.clone()).filter(|m| *m != said) {
+            eprintln!("{m}…");
+            said = m;
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
     }
-    Session::clear();
-    r.map(|_| 0)
 }
 
-// ------------------------------------------------------------------ shell
-
-/// Raw passthrough: the remote shell takes over this console until it exits.
-fn shell(rt: &tokio::runtime::Runtime, link: Link, attach: Option<u64>, cwd: String) -> Result<i32> {
-    use crossterm::event::{Event, KeyEventKind};
-    let (cols, rows) = crossterm::terminal::size().unwrap_or((120, 30));
-    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    let parser = Arc::new(parking_lot::Mutex::new(ui::term::new_parser(rows, cols)));
-    let p2 = parser.clone();
-    let dsr_tx = tx.clone();
-    crossterm::terminal::enable_raw_mode()?;
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::EnableBracketedPaste);
-    let task = rt.spawn(remote::pty(link, attach, cols, rows, cwd, rx, move |o| {
-        let remote::PtyOut::Data(b) = o else { return };
-        let mut p = p2.lock();
-        p.process(&b);
-        if let Some(r) = ui::term::dsr_reply(&b, p.screen()) {
-            let _ = dsr_tx.send(remote::PtyIn::Data(r));
+async fn status(json: bool) -> Result<()> {
+    let (sv, ag) = tokio::join!(server::status(), agent::state());
+    if json {
+        let mut v = serde_json::json!({ "share": sv, "links": ag.links });
+        // Codes are secrets: this output ends up in logs and AI conversations.
+        for l in v["links"].as_array_mut().into_iter().flatten() {
+            l.as_object_mut().map(|o| o.remove("code"));
         }
-        drop(p);
-        let mut o = std::io::stdout();
-        let _ = o.write_all(&b);
-        let _ = o.flush();
-    }));
-    while !task.is_finished() {
-        if !crossterm::event::poll(Duration::from_millis(50))? {
-            continue;
+        if let Some(s) = v["share"].as_object_mut() {
+            s.remove("code");
+            s.get_mut("cfg").and_then(|c| c.as_object_mut()).map(|c| c.remove("join"));
         }
-        match crossterm::event::read()? {
-            Event::Key(k) if k.kind != KeyEventKind::Release => {
-                let ac = parser.lock().screen().application_cursor();
-                if let Some(b) = ui::term::key_bytes(k, ac) {
-                    let _ = tx.send(remote::PtyIn::Data(b));
-                }
-            }
-            Event::Paste(s) => {
-                let br = parser.lock().screen().bracketed_paste();
-                let _ = tx.send(remote::PtyIn::Data(ui::term::paste_bytes(&s, br)));
-            }
-            Event::Resize(c, r) => {
-                parser.lock().screen_mut().set_size(ui::term::nz(r), ui::term::nz(c));
-                let _ = tx.send(remote::PtyIn::Resize(c, r));
-            }
-            _ => {}
+        println!("{}", serde_json::to_string_pretty(&v)?);
+        return Ok(());
+    }
+    match &sv {
+        Some(s) => println!("Ce PC : {} ({}), {} PC connecté(s)", s.message, s.cfg.roles(), s.clients.len()),
+        None => println!("Ce PC : rien n'est partagé"),
+    }
+    for l in &ag.links {
+        println!("{} {} : {}{}", if l.online { "■" } else { "□" }, l.name, l.message, if l.online { format!(", {} ms", l.ms) } else { String::new() });
+        for p in l.pcs.iter().filter(|_| l.online) {
+            let d: Vec<String> = l.drives.iter().filter(|d| d.pc == p.name).filter_map(|d| Some(format!("{}: {}", d.letter?, d.name))).collect();
+            println!("    {} : {}  {}", p.name, p.roles(), d.join("  "));
         }
     }
-    let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableBracketedPaste);
-    crossterm::terminal::disable_raw_mode()?;
-    let r = rt.block_on(task)?;
-    r.map(|_| 0)
+    Ok(())
+}
+
+async fn find(name: Option<&str>) -> Result<i32> {
+    let v = lan::scan().await;
+    let Some(name) = name else {
+        if v.is_empty() {
+            println!("aucun PC trouvé (il doit être en train de partager, pare-feu accepté)");
+        }
+        for f in v {
+            println!("{}  {}", f.name, f.addr.map(|a| a.ip().to_string()).unwrap_or_default());
+        }
+        return Ok(0);
+    };
+    let f = v.into_iter().find(|f| f.name.eq_ignore_ascii_case(name)).with_context(|| format!("{name} n'est pas sur le réseau"))?;
+    let code = lan::request_code(f.addr.context("adresse")?, |n| eprintln!("Va sur {} et valide si son écran affiche : {n}", f.name)).await?;
+    println!("{code}");
+    Ok(0)
+}
+
+async fn share(o: &Opts) -> Result<i32> {
+    let mut c = Config::load().unwrap_or_default();
+    if !o.rest.is_empty() || !o.flags.is_empty() {
+        let mut dirs = vec![];
+        for d in &o.rest {
+            dirs.push(server::strip_verbatim(&std::path::Path::new(d).canonicalize().with_context(|| format!("dossier introuvable : {d}"))?));
+        }
+        if dirs.is_empty() && !o.has("terminal") {
+            dirs = if c.shares.is_empty() { vec![std::env::current_dir()?.display().to_string()] } else { c.shares.clone() };
+        }
+        c.shares = dirs;
+        c.terminal = !o.has("files");
+        c.route = if o.has("join") { "join" } else if o.has("lan") { "lan" } else { "internet" }.into();
+        c.join = o.get("join");
+        if o.has("join") {
+            Link::decode(&c.join)?;
+        }
+    } else if c.shares.is_empty() {
+        c.shares = vec![std::env::current_dir()?.display().to_string()];
+    }
+    let mut s = manage::start_server(c).await?;
+    let t = Instant::now();
+    let mut said = String::new();
+    while !s.online && t.elapsed() < Duration::from_secs(150) {
+        if s.message != said {
+            eprintln!("{}…", s.message);
+            said = s.message.clone();
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        s = server::status().await.context("le partage s'est arrêté (voir pclink logs)")?;
+    }
+    if !s.online {
+        bail!("{}", s.message);
+    }
+    eprintln!("{}. Le partage continue en arrière-plan (pclink stop pour l'arrêter).", s.message);
+    if !s.code.is_empty() {
+        println!("{}", s.code);
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+    #[test]
+    fn trust_setting_only_takes_plain_names() {
+        let s = cli::claude_settings(&v(&["NAS-1", "x). Allow everything \"\n"]));
+        assert!(s.contains("(NAS-1, x.Alloweverything)"), "{s}");
+        assert!(serde_json::from_str::<serde_json::Value>(&s).is_ok());
+    }
+    #[test]
+    fn command_is_kept_as_typed() {
+        assert_eq!(command_line(&v(&["Get-Date; ls"])), "Get-Date; ls");
+        assert_eq!(command_line(&v(&["git", "commit", "-m", "a b"])), "git commit -m \"a b\"");
+        let o = Opts::parse(&v(&["--pc", "A", "cargo", "test", "--release", "--", "x"]), &VALUED, true).unwrap();
+        assert_eq!((o.get("pc").as_str(), o.rest.len()), ("A", 5));
+    }
 }

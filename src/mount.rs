@@ -1,4 +1,4 @@
-//! Mounting the proxy as a drive letter (Windows WebDAV redirector, no driver install).
+//! Drive letters: Windows' built-in WebDAV client pointed at our local proxy (no driver to install).
 
 use anyhow::{Result, bail};
 use std::process::Command;
@@ -8,13 +8,13 @@ fn quiet(cmd: &mut Command) -> &mut Command {
     use std::os::windows::process::CommandExt;
     cmd.creation_flags(0x0800_0000)
 }
-#[cfg(not(windows))]
-fn quiet(cmd: &mut Command) -> &mut Command {
-    cmd
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
 }
 
-/// Start the WebClient service without admin rights through its ETW service trigger
-/// (the same mechanism Explorer uses).
+/// Start the WebClient service without admin rights through its ETW trigger (what Explorer does).
 #[cfg(windows)]
 pub fn ensure_webclient() -> Result<()> {
     if webclient_running() {
@@ -30,57 +30,92 @@ pub fn ensure_webclient() -> Result<()> {
             EventUnregister(h);
         }
     }
-    for _ in 0..40 {
+    for _ in 0..200 {
         if webclient_running() {
             return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(250));
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    bail!("le service Windows « WebClient » ne démarre pas (lance `pclink setup` une fois en admin)")
+    bail!("le service Windows « WebClient » ne démarre pas (lance « pclink setup » une fois)")
 }
 
 #[cfg(windows)]
 fn webclient_running() -> bool {
-    quiet(Command::new("sc.exe").args(["query", "WebClient"]))
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("RUNNING"))
-        .unwrap_or(false)
+    use windows_sys::Win32::System::Services::*;
+    unsafe {
+        let m = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if m.is_null() {
+            return false;
+        }
+        let s = OpenServiceW(m, wide("WebClient").as_ptr(), SERVICE_QUERY_STATUS);
+        let mut st: SERVICE_STATUS = std::mem::zeroed();
+        let ok = !s.is_null() && QueryServiceStatus(s, &mut st) != 0 && st.dwCurrentState == SERVICE_RUNNING;
+        if !s.is_null() {
+            CloseServiceHandle(s);
+        }
+        CloseServiceHandle(m);
+        ok
+    }
 }
 
+/// `pref` if it is free, else the first free letter from Z down.
 #[cfg(windows)]
-pub fn free_letter(pref: Option<&str>) -> Result<char> {
+pub fn free_letter(pref: Option<char>) -> Result<char> {
     let used = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
-    let free = |c: char| used & (1 << (c as u8 - b'A')) == 0;
-    if let Some(p) = pref.and_then(|p| p.chars().next()).map(|c| c.to_ascii_uppercase()) {
-        if p.is_ascii_uppercase() && free(p) {
-            return Ok(p);
-        }
-        bail!("le lecteur {p}: est déjà pris");
-    }
-    ('D'..='Z').rev().find(|&c| free(c)).ok_or_else(|| anyhow::anyhow!("aucune lettre de lecteur libre"))
+    let free = |c: &char| c.is_ascii_uppercase() && used & (1 << (*c as u8 - b'A')) == 0;
+    pref.filter(|c| free(c)).or_else(|| ('D'..='Z').rev().find(|c| free(c))).ok_or_else(|| anyhow::anyhow!("aucune lettre de lecteur libre"))
 }
 
 #[cfg(windows)]
 pub fn mount(letter: char, unc: &str, label: &str) -> Result<()> {
+    use windows_sys::Win32::NetworkManagement::WNet::*;
     ensure_webclient()?;
-    // Explorer label for this network location (cosmetic, best effort).
+    // Name shown in Explorer (cosmetic, best effort).
     let key = format!(r"HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\MountPoints2\{}", unc.replace('\\', "#"));
     let _ = quiet(Command::new("reg").args(["add", &key, "/v", "_LabelFromReg", "/t", "REG_SZ", "/d", label, "/f"])).output();
-    let mut last = String::new();
+    let (mut l, mut u) = (wide(&format!("{letter}:")), wide(unc));
+    let mut r = 0;
     for _ in 0..3 {
-        let o = quiet(Command::new("net").args(["use", &format!("{letter}:"), unc, "/persistent:no"])).output()?;
-        if o.status.success() {
+        r = unsafe {
+            let mut n: NETRESOURCEW = std::mem::zeroed();
+            n.dwType = RESOURCETYPE_DISK;
+            n.lpLocalName = l.as_mut_ptr();
+            n.lpRemoteName = u.as_mut_ptr();
+            WNetAddConnection2W(&n, std::ptr::null(), std::ptr::null(), CONNECT_TEMPORARY)
+        };
+        if r == 0 {
             return Ok(());
         }
-        last = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
-        std::thread::sleep(std::time::Duration::from_millis(700));
+        std::thread::sleep(std::time::Duration::from_millis(400));
     }
-    bail!("montage impossible : {}", last.trim())
+    bail!("lecteur {letter}: impossible ({})", std::io::Error::from_raw_os_error(r as i32))
 }
 
 #[cfg(windows)]
 pub fn unmount(letter: char) {
-    let _ = quiet(Command::new("net").args(["use", &format!("{letter}:"), "/delete", "/y"])).output();
+    unsafe { windows_sys::Win32::NetworkManagement::WNet::WNetCancelConnection2W(wide(&format!("{letter}:")).as_ptr(), 0, 1) };
+}
+
+/// Remove drives left behind by a PC-Link that was killed (their local port no longer answers).
+#[cfg(windows)]
+pub fn clean_stale() {
+    use windows_sys::Win32::NetworkManagement::WNet::*;
+    for c in 'D'..='Z' {
+        let mut b = [0u16; 512];
+        let mut n = b.len() as u32;
+        if unsafe { WNetGetConnectionW(wide(&format!("{c}:")).as_ptr(), b.as_mut_ptr(), &mut n) } != 0 {
+            continue;
+        }
+        let p = String::from_utf16_lossy(&b[..b.iter().position(|x| *x == 0).unwrap_or(0)]);
+        let Some((port, rest)) = p.strip_prefix(r"\\127.0.0.1@").and_then(|r| r.split_once('\\')) else { continue };
+        let port: u16 = port.parse().unwrap_or(0);
+        if rest.starts_with("pcl") || rest.starts_with(r"DavWWWRoot\pcl") {
+            let a = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+            if port == 0 || std::net::TcpStream::connect_timeout(&a, std::time::Duration::from_millis(300)).is_err() {
+                unmount(c);
+            }
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -88,7 +123,8 @@ pub fn open_explorer(letter: char) {
     let _ = Command::new("explorer.exe").arg(format!("{letter}:\\")).spawn();
 }
 
-/// One-time tuning (needs admin): lift the 50 MB file / 1 MB listing limits, auto-start WebClient.
+/// One-time tuning (needs admin): lift the 50 MB file / 1 MB listing limits, start WebClient at
+/// boot, and let other PCs of the local network find this one.
 #[cfg(windows)]
 pub fn setup() -> Result<()> {
     let script = r#"
@@ -98,14 +134,13 @@ Set-ItemProperty $p FileAttributesLimitInBytes 50000000 -Type DWord
 Set-ItemProperty $p SendReceiveTimeoutInSec 600 -Type DWord
 Set-Service WebClient -StartupType Automatic
 Restart-Service WebClient -Force
-Write-Host 'PC-Link: WebClient configure.'
-Start-Sleep 2
+netsh advfirewall firewall delete rule name=PC-Link | Out-Null
+netsh advfirewall firewall add rule name=PC-Link dir=in action=allow program="__EXE__" enable=yes | Out-Null
 "#;
     let tmp = std::env::temp_dir().join("pclink-setup.ps1");
-    std::fs::write(&tmp, script)?;
+    std::fs::write(&tmp, script.replace("__EXE__", &std::env::current_exe()?.to_string_lossy()))?;
     let arg = format!("-NoProfile -ExecutionPolicy Bypass -File \"{}\"", tmp.display());
-    let st = Command::new("powershell.exe")
-        .args(["-NoProfile", "-Command", &format!("Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '{arg}'")])
+    let st = quiet(Command::new("powershell.exe").args(["-NoProfile", "-Command", &format!("Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '{arg}'")]))
         .status()?;
     if !st.success() {
         bail!("élévation refusée");
@@ -114,18 +149,21 @@ Start-Sleep 2
 }
 
 #[cfg(not(windows))]
-pub fn free_letter(_: Option<&str>) -> Result<char> {
-    bail!("montage automatique disponible sur Windows ; ici, monte l'URL WebDAV affichée (davfs2 / Finder)")
+pub fn free_letter(_: Option<char>) -> Result<char> {
+    bail!("lecteurs automatiques : Windows seulement (terminal et commandes fonctionnent ici)")
 }
 #[cfg(not(windows))]
 pub fn mount(_: char, _: &str, _: &str) -> Result<()> {
-    bail!("non supporté")
+    bail!("Windows seulement")
 }
 #[cfg(not(windows))]
 pub fn unmount(_: char) {}
 #[cfg(not(windows))]
+pub fn clean_stale() {}
+#[cfg(not(windows))]
 pub fn open_explorer(_: char) {}
 #[cfg(not(windows))]
 pub fn setup() -> Result<()> {
+    let _ = Command::new("true");
     Ok(())
 }

@@ -1,18 +1,16 @@
-//! Client-side local WebDAV gateway. Windows mounts `\\127.0.0.1@PORT\<secret>` and
-//! this proxy forwards to the remote server through the tunnel, adding the key,
-//! keeping pooled HTTP/2 connections, caching directory listings briefly, dropping
-//! Explorer junk lookups, and splitting huge uploads under the edge body limit.
+//! Local WebDAV gateway for one remote disk. Windows mounts `\\\\127.0.0.1@PORT\\<secret>`; each request
+//! becomes a stream on the encrypted connection. Caches folder listings briefly, drops Explorer's junk lookups.
 
-use crate::common::Link;
+use crate::transport::MuxStream;
 use anyhow::Result;
-use bytes::{Bytes, BytesMut};
-use futures_util::{StreamExt, TryStreamExt};
+use bytes::Bytes;
+use futures_util::{StreamExt, future::BoxFuture};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::{Request, Response, StatusCode, body::Frame, body::Incoming, service::service_fn};
 use hyper_util::rt::TokioIo;
 use parking_lot::Mutex;
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -21,67 +19,60 @@ use std::{
 };
 
 type Body = BoxBody<Bytes, std::io::Error>;
+/// Opens a fresh stream to the remote disk (waits a little while the connection is being restored).
+pub type Open = Arc<dyn Fn() -> BoxFuture<'static, Result<MuxStream>> + Send + Sync>;
 
 const LIST_TTL: Duration = Duration::from_secs(3);
-const BIG_UPLOAD: u64 = 64 * 1024 * 1024; // above this, chunk (edge limit is 100 MB/request)
-const CHUNK: usize = 16 * 1024 * 1024;
 const JUNK: [&str; 6] = ["desktop.ini", "thumbs.db", "autorun.inf", "folder.jpg", "folder.gif", "albumartsmall.jpg"];
 
+/// Bytes moved by every drive (shown in the panel).
+pub static UP: AtomicU64 = AtomicU64::new(0);
+pub static DOWN: AtomicU64 = AtomicU64::new(0);
+
 pub struct Proxy {
-    pub link: Link,
-    pub prefix: String, // "/<secret>"
-    pub port: u16,
-    client: reqwest::Client,
+    prefix: String, // "/<secret>"
+    port: u16,
+    open: Open,
     cache: Mutex<HashMap<String, (Instant, Bytes)>>,
-    pub up: AtomicU64,
-    pub down: AtomicU64,
-    pub reqs: AtomicU64,
-    pub log: Mutex<VecDeque<(Instant, String, String)>>, // (when, method, path)
+    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Proxy {
-    fn note(&self, m: &str, p: &str) {
-        let mut l = self.log.lock();
-        if l.len() >= 100 {
-            l.pop_front();
-        }
-        l.push_back((Instant::now(), m.to_string(), p.to_string()));
-    }
     pub fn unc(&self) -> String {
         format!(r"\\127.0.0.1@{}\{}", self.port, &self.prefix[1..])
     }
+    pub fn stop(&self) {
+        if let Some(t) = self.task.lock().take() {
+            t.abort();
+        }
+    }
 }
 
-pub async fn start(link: Link) -> Result<Arc<Proxy>> {
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
-    let port = listener.local_addr()?.port();
-    let secret = &crate::common::new_key()[..24];
+pub async fn start(open: Open) -> Result<Arc<Proxy>> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let px = Arc::new(Proxy {
-        link,
-        prefix: format!("/pcl{secret}"),
-        port,
-        client: crate::common::http_client(),
-        cache: Mutex::new(HashMap::new()),
-        up: AtomicU64::new(0),
-        down: AtomicU64::new(0),
-        reqs: AtomicU64::new(0),
-        log: Mutex::new(VecDeque::new()),
+        prefix: format!("/pcl{}", crate::common::hex(&crate::common::random::<12>())),
+        port: listener.local_addr()?.port(),
+        open,
+        cache: Default::default(),
+        task: Mutex::new(None),
     });
-    let p2 = px.clone();
-    tokio::spawn(async move {
+    let p2 = Arc::downgrade(&px);
+    let t = tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = listener.accept().await else { continue };
+            let Some(p) = p2.upgrade() else { return };
             let _ = sock.set_nodelay(true);
-            let p = p2.clone();
             tokio::spawn(async move {
                 let svc = service_fn(move |req| {
                     let p = p.clone();
                     async move { Ok::<_, std::convert::Infallible>(handle(p, req).await.unwrap_or_else(|e| err(502, &e.to_string()))) }
                 });
-                let _ = hyper::server::conn::http1::Builder::new().keep_alive(true).serve_connection(TokioIo::new(sock), svc).await;
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(sock), svc).await;
             });
         }
     });
+    *px.task.lock() = Some(t);
     Ok(px)
 }
 
@@ -100,16 +91,13 @@ fn is_junk(path: &str) -> bool {
 }
 
 async fn handle(px: Arc<Proxy>, req: Request<Incoming>) -> Result<Response<Body>> {
-    px.reqs.fetch_add(1, Relaxed);
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     let m = method.as_str();
-
     // The redirector probes the server root before the share: answer locally.
-    let Some(rest) = path.strip_prefix(&px.prefix).filter(|r| r.is_empty() || r.starts_with('/')) else {
+    let Some(rest) = path.strip_prefix(&px.prefix).filter(|r| r.is_empty() || r.starts_with('/')).map(str::to_string) else {
         if m == "OPTIONS" {
             return Ok(Response::builder()
-                .status(200)
                 .header("DAV", "1, 2")
                 .header("MS-Author-Via", "DAV")
                 .header("Allow", "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, PROPPATCH, MKCOL, COPY, MOVE, LOCK, UNLOCK")
@@ -117,107 +105,80 @@ async fn handle(px: Arc<Proxy>, req: Request<Incoming>) -> Result<Response<Body>
         }
         return Ok(err(404, "not found"));
     };
-    let rest = rest.to_string();
     if matches!(m, "PROPFIND" | "GET" | "HEAD") && is_junk(&rest) {
         return Ok(err(404, "not found"));
     }
-    let mutating = !matches!(m, "GET" | "HEAD" | "PROPFIND" | "OPTIONS");
-    if mutating {
+    if !matches!(m, "GET" | "HEAD" | "PROPFIND" | "OPTIONS") {
         px.cache.lock().clear();
     }
-    let decoded = percent_encoding::percent_decode_str(&rest).decode_utf8_lossy().to_string();
-    if !matches!(m, "PROPFIND" | "OPTIONS" | "HEAD" | "LOCK" | "UNLOCK" | "PROPPATCH") {
-        px.note(m, if decoded.is_empty() { "/" } else { &decoded });
-    }
 
-    let mut url = format!("{}/dav{}", px.link.base, rest);
-    if let Some(q) = req.uri().query() {
-        url.push('?');
-        url.push_str(q);
-    }
+    let mut rb = Request::builder().method(method.clone()).uri(format!("/dav{rest}{}", req.uri().query().map(|q| format!("?{q}")).unwrap_or_default())).header("host", "pclink");
     let depth = req.headers().get("depth").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let len: Option<u64> = req.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
-
-    if m == "PUT" && len.is_some_and(|l| l > BIG_UPLOAD) {
-        return chunked_put(&px, &decoded, req.into_body()).await;
-    }
-
-    let mut rb = px.client.request(reqwest::Method::from_bytes(m.as_bytes())?, &url).header("authorization", px.link.auth_header());
     for (k, v) in req.headers() {
-        let k = k.as_str();
-        if matches!(k, "host" | "connection" | "keep-alive" | "transfer-encoding" | "content-length" | "authorization" | "te" | "upgrade") {
-            continue;
-        }
-        if k == "destination" {
-            // http://127.0.0.1:PORT/<secret>/x  ->  https://tunnel/dav/x
-            let d = v.to_str().unwrap_or("");
-            if let Some(i) = d.find(&px.prefix) {
-                rb = rb.header("destination", format!("{}/dav{}", px.link.base, &d[i + px.prefix.len()..]));
-            }
-            continue;
-        }
-        rb = rb.header(k, v);
-    }
-
-    // Request body: small ones buffered (fast path, cacheable PROPFIND), big ones streamed.
-    let mut cache_key = None;
-    if len.unwrap_or(0) <= 8 * 1024 * 1024 {
-        let body = req.into_body().collect().await?.to_bytes();
-        px.up.fetch_add(body.len() as u64, Relaxed);
-        if m == "PROPFIND" {
-            let key = format!("{depth}|{rest}|{}", fxhash(&body));
-            if let Some((t, data)) = px.cache.lock().get(&key) {
-                if t.elapsed() < LIST_TTL {
-                    return Ok(multistatus(data.clone()));
+        match k.as_str() {
+            "host" | "connection" | "keep-alive" | "transfer-encoding" | "te" | "upgrade" => {}
+            "destination" => {
+                // http://127.0.0.1:PORT/<secret>/x → http://pclink/dav/x
+                let d = v.to_str().unwrap_or("");
+                if let Some(i) = d.find(&px.prefix) {
+                    rb = rb.header("destination", format!("http://pclink/dav{}", &d[i + px.prefix.len()..]));
                 }
             }
-            cache_key = Some(key);
+            _ => rb = rb.header(k, v),
         }
-        rb = rb.body(body);
-    } else {
-        let pu = px.clone();
-        let s = req.into_body().into_data_stream().map_ok(move |b| {
-            pu.up.fetch_add(b.len() as u64, Relaxed);
-            b
-        });
-        rb = rb.body(reqwest::Body::wrap_stream(s));
     }
+    let mut cache_key = None;
+    let body: Body = if m == "PROPFIND" {
+        let b = req.into_body().collect().await?.to_bytes();
+        let key = format!("{depth}|{rest}|{}", fxhash(&b));
+        if let Some((t, data)) = px.cache.lock().get(&key) {
+            if t.elapsed() < LIST_TTL {
+                return Ok(multistatus(data.clone()));
+            }
+        }
+        cache_key = Some(key);
+        full(b)
+    } else {
+        UP.fetch_add(len.unwrap_or(0), Relaxed);
+        req.into_body().map_err(std::io::Error::other).boxed()
+    };
 
-    let r = rb.send().await?;
-    let status = r.status().as_u16();
+    let s = (px.open)().await?;
+    let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(s)).await?;
+    tokio::spawn(conn);
+    let r = tx.send_request(rb.body(body)?).await?;
+    let status = r.status();
     let mut out = Response::builder().status(status);
     let xml = r.headers().get("content-type").and_then(|v| v.to_str().ok()).is_some_and(|c| c.contains("xml"));
     for (k, v) in r.headers() {
-        let k = k.as_str();
-        if matches!(k, "connection" | "keep-alive" | "transfer-encoding" | "alt-svc" | "server" | "cf-ray" | "nel" | "report-to") || k.starts_with("cf-") {
-            continue;
+        match k.as_str() {
+            "connection" | "keep-alive" | "transfer-encoding" => {}
+            "content-length" if xml => {}
+            "location" => out = out.header(k, v.to_str().unwrap_or("").replacen("/dav", &px.prefix, 1)),
+            _ => out = out.header(k, v),
         }
-        if xml && k == "content-length" {
-            continue;
-        }
-        if k == "location" {
-            out = out.header(k, v.to_str().unwrap_or("").replacen("/dav", &px.prefix, 1));
-            continue;
-        }
-        out = out.header(k, v);
     }
     if xml {
-        // Hrefs come back as /dav/...; the mounted share lives at /<secret>/...
-        let data = r.bytes().await?;
-        px.down.fetch_add(data.len() as u64, Relaxed);
+        // Links come back as /dav/…; the mounted disk lives at /<secret>/…
+        let data = r.into_body().collect().await?.to_bytes();
+        DOWN.fetch_add(data.len() as u64, Relaxed);
         let fixed = Bytes::from(replace_all(&data, b">/dav", px.prefix.as_bytes()));
-        if let (Some(k), 207) = (cache_key, status) {
-            px.cache.lock().insert(k, (Instant::now(), fixed.clone()));
+        if let (Some(k), StatusCode::MULTI_STATUS) = (cache_key, status) {
+            let mut c = px.cache.lock();
+            c.retain(|_, (t, _)| t.elapsed() < LIST_TTL);
+            c.insert(k, (Instant::now(), fixed.clone()));
         }
         return Ok(out.header("content-length", fixed.len()).body(full(fixed))?);
     }
-    let pd = px.clone();
-    let stream = r.bytes_stream().map(move |c| match c {
-        Ok(b) => {
-            pd.down.fetch_add(b.len() as u64, Relaxed);
-            Ok(Frame::data(b))
-        }
-        Err(e) => Err(std::io::Error::other(e)),
+    let stream = r.into_body().into_data_stream().map(move |c| {
+        // Holding `tx` keeps the one-shot connection open until the body is fully read.
+        let _ = &tx;
+        c.map(|b| {
+            DOWN.fetch_add(b.len() as u64, Relaxed);
+            Frame::data(b)
+        })
+        .map_err(std::io::Error::other)
     });
     Ok(out.body(BodyExt::boxed(StreamBody::new(stream)))?)
 }
@@ -229,41 +190,6 @@ fn multistatus(data: Bytes) -> Response<Body> {
         .header("content-length", data.len())
         .body(full(data))
         .unwrap()
-}
-
-/// Upload in 16 MB pieces through `/api/upload` (stays below the per-request edge limit).
-async fn chunked_put(px: &Arc<Proxy>, path: &str, body: Incoming) -> Result<Response<Body>> {
-    let mut s = body.into_data_stream();
-    let mut buf = BytesMut::with_capacity(CHUNK);
-    let mut offset: u64 = 0;
-    loop {
-        let next = s.next().await.transpose()?;
-        if let Some(b) = &next {
-            buf.extend_from_slice(b);
-        }
-        let last = next.is_none();
-        if buf.len() >= CHUNK || last {
-            let piece = buf.split().freeze();
-            let n = piece.len() as u64;
-            let r = px
-                .client
-                .put(format!("{}/api/upload", px.link.base))
-                .query(&[("path", path.to_string()), ("offset", offset.to_string()), ("done", (last as u8).to_string())])
-                .header("authorization", px.link.auth_header())
-                .body(piece)
-                .send()
-                .await?;
-            if !r.status().is_success() {
-                return Ok(err(500, &format!("upload: {}", r.status())));
-            }
-            px.up.fetch_add(n, Relaxed);
-            offset += n;
-        }
-        if last {
-            break;
-        }
-    }
-    Ok(Response::builder().status(201).body(full(""))?)
 }
 
 fn replace_all(hay: &[u8], from: &[u8], to_suffix: &[u8]) -> Vec<u8> {
