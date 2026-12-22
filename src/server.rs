@@ -5,7 +5,7 @@ use crate::pty::Session;
 use crate::transport::*;
 use anyhow::{Context, Result, anyhow, bail};
 use bytes::Bytes;
-use dav_server::{DavHandler, fakels::FakeLs, localfs::LocalFs};
+use dav_server::{DavHandler, davpath::DavPath, fakels::FakeLs, fs::*, localfs::LocalFs};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -210,6 +210,48 @@ fn within(root: &Path, rel: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// A shared folder that checks where every access really lands, links included. The check sits here,
+/// under the WebDAV handler, so no spelling of an address and no recursive copy can go around it.
+#[derive(Clone)]
+struct Inside {
+    root: PathBuf,
+    fs: Box<LocalFs>,
+}
+
+impl Inside {
+    fn check(&self, p: &DavPath) -> FsResult<()> {
+        within(&self.root, &p.as_rel_ospath().to_string_lossy()).map(|_| ()).map_err(|_| FsError::Forbidden)
+    }
+}
+
+/// Forward a call once each path has been checked.
+macro_rules! checked {
+    ($(fn $f:ident($($p:ident),+ $(; $x:ident: $t:ty)?) -> $r:ty;)*) => {$(
+        fn $f<'a>(&'a self, $($p: &'a DavPath),+ $(, $x: $t)?) -> FsFuture<'a, $r> {
+            Box::pin(async move {
+                $(self.check($p)?;)+
+                DavFileSystem::$f(&*self.fs, $($p),+ $(, $x)?).await
+            })
+        }
+    )*};
+}
+
+impl DavFileSystem for Inside {
+    checked! {
+        fn open(path; options: OpenOptions) -> Box<dyn DavFile>;
+        fn read_dir(path; meta: ReadDirMeta) -> FsStream<Box<dyn DavDirEntry>>;
+        fn metadata(path) -> Box<dyn DavMetaData>;
+        fn symlink_metadata(path) -> Box<dyn DavMetaData>;
+        fn create_dir(path) -> ();
+        fn remove_dir(path) -> ();
+        fn remove_file(path) -> ();
+        fn rename(from, to) -> ();
+        fn copy(from, to) -> ();
+        fn set_modified(path; tm: std::time::SystemTime) -> ();
+        fn set_created(path; tm: std::time::SystemTime) -> ();
+    }
+}
+
 /// WebDAV path whose decoded form could be read as another drive or parent folder by Windows.
 fn sneaky(path: &str) -> bool {
     let p = percent_encoding::percent_decode_str(path).decode_utf8_lossy().to_string();
@@ -231,7 +273,12 @@ impl Server {
             if !path.is_dir() {
                 bail!("ce n'est pas un dossier : {s}");
             }
-            let dav = DavHandler::builder().filesystem(LocalFs::new(&path, false, cfg!(windows), false)).locksystem(FakeLs::new()).strip_prefix("/dav").build_handler();
+            let fs = LocalFs::new(&path, false, cfg!(windows), false);
+            // With files only, nothing may lead out of the folder. (With the terminal shared too, a
+            // command could go there anyway, and the owner's own links are useful.)
+            let dav = DavHandler::builder();
+            let dav = if cfg.terminal { dav.filesystem(fs) } else { dav.filesystem(Box::new(Inside { root: path.clone(), fs })) };
+            let dav = dav.locksystem(FakeLs::new()).strip_prefix("/dav").build_handler();
             disks.push(Disk { name: disk_name(&path, &disks), path, dav });
         }
         if disks.is_empty() && !cfg.terminal {
@@ -715,19 +762,12 @@ impl Server {
     // -------------------------------------------------------------- files
 
     async fn dav(self: Arc<Self>, h: Head, s: MuxStream) -> Result<()> {
-        let disk = self.disks.get(h.share.unwrap_or(0)).context("disque inconnu")?;
-        let (dav, root) = (disk.dav.clone(), disk.path.clone());
-        // With files only, links leading out of the folder are refused, as for `get`/`put`.
-        let strict = !self.cfg.terminal;
+        let dav = self.disks.get(h.share.unwrap_or(0)).context("disque inconnu")?.dav.clone();
         let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-            let (dav, root) = (dav.clone(), root.clone());
+            let dav = dav.clone();
             async move {
                 let to = req.headers().get("destination").map(|d| d.to_str().unwrap_or(":").trim_start_matches("http://pclink").to_string());
-                let bad = |p: &str| {
-                    let rel = percent_encoding::percent_decode_str(p.strip_prefix("/dav").unwrap_or(p)).decode_utf8_lossy().to_string();
-                    (cfg!(windows) && sneaky(p)) || (strict && within(&root, &rel).is_err())
-                };
-                if bad(req.uri().path()) || to.is_some_and(|t| bad(&t)) {
+                if cfg!(windows) && (sneaky(req.uri().path()) || to.is_some_and(|t| sneaky(&t))) {
                     let mut r = hyper::Response::new(dav_server::body::Body::from("chemin refusé"));
                     *r.status_mut() = hyper::StatusCode::FORBIDDEN;
                     return Ok(r);
@@ -1094,5 +1134,45 @@ mod tests {
         assert!(sneaky("/dav/..%5C..%5Cx") && sneaky("/dav/D%3Ax") && sneaky("/dav/%2e%2e/x"));
         assert!(!sneaky("/dav/dossier%20%C3%A9/a..b.txt"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Requests as a hostile client would send them, straight to the handler.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn files_only_share_never_follows_links_out() {
+        let t = std::env::temp_dir().join(format!("pclink-inside-{}", std::process::id()));
+        let (root, out) = (t.join("share"), t.join("out"));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(&out).unwrap();
+        std::fs::write(out.join("secret.txt"), "SECRET").unwrap();
+        std::fs::write(root.join("sub/ok.txt"), "fine").unwrap();
+        let link = root.join("sub").join("link");
+        assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&out).output().unwrap().status.success());
+        let cfg = |terminal| Config { shares: vec![root.to_string_lossy().into()], terminal, ..Default::default() };
+        let dav = Server::new(cfg(false)).unwrap().disks[0].dav.clone();
+        let send = |m: &str, uri: &str, to: &str| {
+            let r = hyper::Request::builder().method(m).uri(uri).header("host", "pclink");
+            let r = if to.is_empty() { r } else { r.header("destination", to) };
+            let dav = dav.clone();
+            let r = r.body(if m == "PUT" { dav_server::body::Body::from("x") } else { dav_server::body::Body::empty() }).unwrap();
+            async move {
+                use http_body_util::BodyExt;
+                let r = dav.handle(r).await;
+                (r.status().as_u16(), r.into_body().collect().await.map(|b| String::from_utf8_lossy(&b.to_bytes()).to_string()).unwrap_or_default())
+            }
+        };
+        assert_eq!(send("GET", "/dav/sub/ok.txt", "").await, (200, "fine".into()));
+        for uri in ["/dav/sub/link/secret.txt", "/%64av/sub/link/secret.txt", "//dav/sub/link/secret.txt", "/./dav/sub/link/secret.txt", "/dav/x/../sub/link/secret.txt"] {
+            let (code, body) = send("GET", uri, "").await;
+            assert!(code >= 400 && !body.contains("SECRET"), "{uri}: {code}");
+        }
+        assert!(send("PUT", "/dav/sub/link/new.txt", "").await.0 >= 400);
+        send("COPY", "/dav/sub", "http://pclink/dav/copy").await;
+        assert!(root.join("copy/ok.txt").exists() && !root.join("copy/link/secret.txt").exists(), "a recursive copy must not pull files from outside");
+        send("DELETE", "/dav/sub", "").await;
+        assert_eq!(std::fs::read_to_string(out.join("secret.txt")).unwrap(), "SECRET", "a recursive delete must not reach outside");
+        assert!(!out.join("new.txt").exists());
+        let _ = std::process::Command::new("cmd").args(["/c", "rd"]).arg(&link).output();
+        let _ = std::fs::remove_dir_all(&t);
     }
 }
