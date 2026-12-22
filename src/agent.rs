@@ -72,6 +72,8 @@ pub struct LinkInfo {
     pub name: String,
     pub code: String,
     pub on: bool,
+    /// Lasts only as long as the window that opened it.
+    pub temp: bool,
     pub online: bool,
     pub message: String,
     pub route: String,
@@ -96,6 +98,7 @@ struct Mounted {
 struct Conn {
     link: Link,
     want_drives: bool,
+    temp: std::sync::atomic::AtomicBool,
     info: Mutex<LinkInfo>,
     mux: watch::Sender<Option<Mux>>,
     drives: Mutex<BTreeMap<(String, String), Mounted>>,
@@ -127,7 +130,7 @@ impl Conn {
 impl Agent {
     fn save(&self) {
         let mut v = saved();
-        for c in self.conns.lock().iter() {
+        for c in self.conns.lock().iter().filter(|c| !c.temp.load(Relaxed)) {
             let i = c.info.lock();
             let s = Saved { code: i.code.clone(), name: i.name.clone(), on: true, drives: c.want_drives };
             let id = c.link.id();
@@ -139,20 +142,28 @@ impl Agent {
         save_json("pcs.json", &v);
     }
 
-    fn add(self: &Arc<Self>, code: &str, name: &str, drives: bool) -> Result<String> {
+    fn add(self: &Arc<Self>, code: &str, name: &str, drives: bool, temp: bool) -> Result<String> {
         let link = Link::decode(code)?;
         let id = link.id();
         let old = self.conns.lock().iter().find(|c| c.link.id() == id).cloned();
         if let Some(o) = old {
+            if temp && !o.temp.load(Relaxed) {
+                bail!("ce PC est déjà connecté de façon permanente");
+            }
             if o.link == link && o.want_drives == drives {
+                if !temp && o.temp.swap(false, Relaxed) {
+                    o.info.lock().temp = false; // the user decided to keep it
+                    self.save();
+                }
                 return Ok(id);
             }
             self.drop_conn(&o);
         }
         let c = Arc::new(Conn {
-            info: Mutex::new(LinkInfo { id: id.clone(), name: if name.is_empty() { "nouveau PC".into() } else { name.into() }, code: link.encode(), on: true, message: "connexion".into(), ..Default::default() }),
+            info: Mutex::new(LinkInfo { id: id.clone(), name: if name.is_empty() { "nouveau PC".into() } else { name.into() }, code: link.encode(), on: true, temp, message: "connexion".into(), ..Default::default() }),
             link,
             want_drives: drives,
+            temp: temp.into(),
             mux: watch::channel(None).0,
             drives: Default::default(),
             stop: watch::channel(false).0,
@@ -461,7 +472,7 @@ if($LASTEXITCODE){exit $LASTEXITCODE}
         // Same secret, but reached another way from now on.
         let new = new.filter(|n| n != "pcl2_inchange");
         if new.is_some() && pc.name.eq_ignore_ascii_case(&c.info.lock().name.clone()) {
-            self.add(&new.unwrap(), &pc.name, c.want_drives)?;
+            self.add(&new.unwrap(), &pc.name, c.want_drives, c.temp.load(Relaxed))?;
         }
         Ok(format!("{} est mis à jour : il revient dans quelques secondes", pc.name))
     }
@@ -490,7 +501,23 @@ if($LASTEXITCODE){exit $LASTEXITCODE}
                 }
             }
             "state" => Ok(json!(self.state())),
-            "add" => self.add(&r.code, &saved().iter().find(|s| s.code == r.code).map(|s| s.name.clone()).unwrap_or_default(), r.drives).map(|id| json!({ "id": id })),
+            // The caller keeps this connection open as long as it wants the PC: closing its window,
+            // or a crash, ends the session and takes the drives away.
+            "temp" => match self.add(&r.code, "", r.drives, true) {
+                Ok(id) => {
+                    s.write_all(format!("{}\n", json!({ "id": id })).as_bytes()).await?;
+                    let _ = tokio::io::AsyncReadExt::read(&mut s, &mut [0u8; 1]).await;
+                    let c = self.conns.lock().iter().find(|c| c.link.id() == id && c.temp.load(Relaxed)).cloned();
+                    if let Some(c) = c {
+                        log("INFO", format!("{} : session temporaire terminée", c.info.lock().name));
+                        let a = self.clone();
+                        tokio::task::spawn_blocking(move || a.drop_conn(&c)).await?;
+                    }
+                    return Ok(());
+                }
+                Err(e) => Err(e),
+            },
+            "add" => self.add(&r.code, &saved().iter().find(|s| s.code == r.code).map(|s| s.name.clone()).unwrap_or_default(), r.drives, false).map(|id| json!({ "id": id })),
             "remove" | "forget" => {
                 let c = self.conns.lock().iter().find(|c| r.pc.is_empty() || c.link.id() == r.pc || c.info.lock().name.eq_ignore_ascii_case(&r.pc)).cloned();
                 if let Some(c) = &c {
@@ -525,7 +552,7 @@ pub async fn run() -> Result<()> {
     let token = hex(&random::<32>());
     let ag = Arc::new(Agent { conns: Default::default(), mounting: Default::default(), stop: watch::channel(false).0 });
     for s in saved().into_iter().filter(|s| s.on) {
-        let _ = ag.add(&s.code, &s.name, s.drives);
+        let _ = ag.add(&s.code, &s.name, s.drives, false);
     }
     save_json("agent.json", &Door { pid: std::process::id(), port: l.local_addr()?.port(), token: token.clone() });
     std::thread::spawn(mount::clean_stale);
@@ -583,6 +610,17 @@ pub async fn state() -> State {
             ..Default::default()
         },
     }
+}
+
+/// Connect a PC until the returned handle is dropped. Nothing is saved.
+pub async fn temporary(code: &str) -> Result<(String, BoxIo)> {
+    ensure().await?;
+    let mut s = door(Req { op: "temp".into(), code: code.into(), drives: true, ..Default::default() }).await?;
+    let v: Value = serde_json::from_str(&read_line(&mut s).await?)?;
+    if let Some(e) = v["err"].as_str() {
+        bail!("{e}");
+    }
+    Ok((v["id"].as_str().unwrap_or("").into(), Box::new(s)))
 }
 
 pub async fn ensure() -> Result<()> {

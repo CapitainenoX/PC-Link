@@ -57,6 +57,7 @@ FICHIERS
 
 SE CONNECTER
   pclink connect CODE [CODE...]   connecte et monte les disques (reste actif en arrière-plan)
+  pclink temp CODE                session temporaire : déconnecté à la fermeture de la fenêtre
   pclink disconnect [PC]          pclink status [--json]
   pclink find                     PC du réseau local ; pclink find NOM = récupérer son code
 
@@ -182,7 +183,7 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let Some(cmd) = args.first().cloned() else {
         if tty {
-            ui::panel::run(rt.handle(), 0)?;
+            ui::panel::run(rt.handle(), 0, None)?;
         } else {
             print!("{HELP}");
         }
@@ -192,7 +193,7 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
     match cmd.as_str() {
         "help" | "--help" | "-h" | "/?" => print!("{HELP}"),
         "version" | "--version" | "-V" => println!("pclink {VERSION}"),
-        "panel" | "dashboard" => ui::panel::run(rt.handle(), 0)?,
+        "panel" | "dashboard" => ui::panel::run(rt.handle(), 0, None)?,
         "terminal" | "t" => {
             if !tty {
                 bail!("le terminal s'ouvre dans une vraie console. Pour un script : pclink <commande>");
@@ -234,6 +235,18 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
                 println!("{}", cli::claude_settings(&pcs));
             } else {
                 println!("{}\nCLAUDE CODE AUTO MODE: the user can paste `pclink ai --settings` into ~/.claude/settings.json.", cli::AI_GUIDE);
+            }
+        }
+        "temp" => {
+            let code = rest.first().context("usage : pclink temp CODE")?;
+            Link::decode(code)?;
+            if tty {
+                ui::panel::run(rt.handle(), 0, Some(code.clone()))?;
+            } else {
+                // From a script: connected until this command is stopped or its input closes.
+                let (_, _held) = rt.block_on(agent::temporary(code))?;
+                println!("connecté, jusqu'à l'arrêt de cette commande");
+                let _ = std::io::stdin().read_line(&mut String::new());
             }
         }
         "connect" | "c" => return rt.block_on(connect(&Opts::parse(rest, &VALUED, false)?)),

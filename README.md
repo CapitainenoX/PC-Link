@@ -19,6 +19,11 @@ You can close the window on both sides: sharing and connections keep running in 
 `Code PC-Link.txt` on the Desktop (also done by itself if copying fails); delete it once used, since
 the code opens that PC.
 
+### Temporary session
+
+*Session temporaire* (or `pclink temp CODE`) connects a PC only while the window is open. Nothing is
+saved; closing the window, even by its cross, disconnects the PC and removes its drives.
+
 ### Get a code over the Wi-Fi, without copying anything
 
 The shared PC and yours are on the same network: *PC du réseau* → pick the PC. Both screens show

@@ -49,6 +49,8 @@ struct App {
     menu: Option<(Vec<(String, String)>, usize)>,
     note: Option<(Instant, String)>,
     hits: Vec<(u16, u16)>,
+    /// Just closed: the other PC may still list them for a moment.
+    closed: Vec<(String, u64)>,
 }
 
 /// Life of one tab: attach, replay after a cut, stop when the shell ends.
@@ -171,7 +173,15 @@ impl App {
                 }
             }
             Ev::End(k, err) => {
-                self.tabs.retain(|t| t.key != k);
+                if let Some(i) = self.tabs.iter().position(|t| t.key == k) {
+                    let t = self.tabs.remove(i);
+                    if t.id > 0 {
+                        self.closed.push((t.pc, t.id));
+                    }
+                    if i < self.cur {
+                        self.cur -= 1;
+                    }
+                }
                 self.cur = self.cur.min(self.tabs.len().saturating_sub(1));
                 if let Some(e) = err {
                     self.say(e);
@@ -181,6 +191,8 @@ impl App {
                 self.state = s;
                 let creating = self.tabs.iter().any(|t| t.id == 0);
                 let list: Vec<(String, Term)> = self.pcs().iter().flat_map(|p| p.terms.iter().map(|t| (p.name.clone(), t.clone()))).collect();
+                // Forget them once they are really gone from the list (numbers start again after a restart).
+                self.closed.retain(|(pc, id)| list.iter().any(|(p, t)| p == pc && t.id == *id));
                 if !creating {
                     // Windows closed over there disappear here; their titles follow.
                     let open: Vec<&agent::LinkInfo> = self.state.links.iter().filter(|l| l.online).collect();
@@ -196,7 +208,7 @@ impl App {
                         }
                     }
                     for (pc, t) in list {
-                        if !self.tabs.iter().any(|x| x.id == t.id && x.pc == pc) {
+                        if !self.tabs.iter().any(|x| x.id == t.id && x.pc == pc) && !self.closed.contains(&(pc.clone(), t.id)) {
                             self.open(&pc, t.id, &t.title, "");
                         }
                     }
@@ -367,6 +379,7 @@ pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
         menu: None,
         note: None,
         hits: vec![],
+        closed: vec![],
     };
     let poll = rt.spawn(async move {
         let mut wait = 60;
@@ -448,7 +461,7 @@ mod tests {
         }
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (ev, mut rx) = unbounded_channel();
-        let mut a = App { rt: rt.handle().clone(), ev, tabs: vec![], cur: 0, next: 0, size: (110, 28), state: Default::default(), asked: false, want: String::new(), menu: None, note: None, hits: vec![] };
+        let mut a = App { rt: rt.handle().clone(), ev, tabs: vec![], cur: 0, next: 0, size: (110, 28), state: Default::default(), asked: false, want: String::new(), menu: None, note: None, hits: vec![], closed: vec![] };
         let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
         let mut until = |a: &mut App, what: &str, ok: &dyn Fn(&App, &str) -> bool| {
             let t0 = Instant::now();
@@ -478,6 +491,12 @@ mod tests {
             let n = a.tabs.len();
             a.key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
             until(&mut a, "closed", &|a, _| a.tabs.len() < n);
+            // It must not come back while the other PC's list catches up.
+            let t = Instant::now();
+            until(&mut a, "stays closed", &|a, _| {
+                assert!(a.tabs.len() < n, "a closed tab came back");
+                t.elapsed() > Duration::from_secs(4)
+            });
         }
     }
 }

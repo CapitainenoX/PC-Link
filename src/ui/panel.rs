@@ -36,6 +36,8 @@ enum Do {
     Stop,
     // remote PCs
     AddCode,
+    AddTemp,
+    Keep(String),
     Link(String),
     Connect(String),
     Disconnect(String),
@@ -93,6 +95,7 @@ enum Msg {
     Number(String, String),
     Code(String, Result<String, String>),
     Update(Option<update::Release>, bool),
+    Held(crate::transport::BoxIo),
 }
 
 struct App {
@@ -119,6 +122,8 @@ struct App {
     hist: VecDeque<(u64, u64)>,
     last: Option<(Instant, u64, u64)>,
     enter: Option<Instant>,
+    /// Temporary PCs: dropped, so disconnected, when this window closes.
+    held: Vec<crate::transport::BoxIo>,
 }
 
 fn onoff(b: bool) -> &'static str {
@@ -139,6 +144,7 @@ impl App {
             hist: VecDeque::new(),
             last: None,
             enter: None,
+            held: vec![],
             sel: 0,
             cfg: Config::load().unwrap_or_default(),
             show: false,
@@ -260,7 +266,8 @@ impl App {
                     Some(_) => v.push(it("Voir le partage en cours", "le code arrive", Do::Page(1))),
                     None => v.push(it("Partager ce PC", "fichiers, terminal, ou les deux", Do::Page(1))),
                 }
-                v.push(it("Me connecter avec un code", "ajoute un PC distant", Do::AddCode));
+                v.push(it("Me connecter avec un code", "le PC est gardé et se reconnecte tout seul", Do::AddCode));
+                v.push(it("Session temporaire", "connecté jusqu'à la fermeture de cette fenêtre", Do::AddTemp));
                 v.push(it("Récupérer le code d'un PC du réseau", "par le Wi-Fi, sans rien recopier", Do::Page(3)));
                 if !self.s.installed {
                     v.push(it("Installer PC-Link sur ce PC", "puis « pclink » marche partout", Do::Install));
@@ -324,7 +331,8 @@ impl App {
                         v.push(it(format!("   {} {}", if i + 1 == l.pcs.len() { "└" } else { "├" }, p.name), what(p), if p.terminal { Do::Terminal(p.name.clone()) } else { Do::Link(l.id.clone()) }));
                     }
                 }
-                v.push(it("[+] Ajouter un PC avec son code", "", Do::AddCode));
+                v.push(it("[+] Ajouter un PC avec son code", "gardé, se reconnecte tout seul", Do::AddCode));
+                v.push(it("[+] Session temporaire", "jusqu'à la fermeture de cette fenêtre", Do::AddTemp));
             }
             3 => {
                 for f in self.found.iter().flatten() {
@@ -422,6 +430,11 @@ impl App {
                 Ok("Partage arrêté".into())
             }),
             Do::AddCode => self.pop = Some(Pop::Input { title: "Me connecter".into(), hint: "Colle le code de l'autre PC (Ctrl+V). Plusieurs codes : sépare-les par un espace.".into(), input: Input::default(), act: Do::AddCode }),
+            Do::AddTemp => self.pop = Some(Pop::Input { title: "Session temporaire".into(), hint: "Colle le code. Rien n'est enregistré : le PC et ses disques se déconnectent quand tu fermes cette fenêtre.".into(), input: Input::default(), act: Do::AddTemp }),
+            Do::Keep(code) => {
+                self.pop = None;
+                self.agent("enregistrement", "PC gardé : il se reconnectera tout seul", true, Req { op: "add".into(), code, drives: true, ..Default::default() });
+            }
             Do::Link(id) => {
                 if let Some(l) = self.s.agent.links.iter().find(|l| l.id == id).cloned() {
                     self.link_menu(&l);
@@ -567,6 +580,18 @@ impl App {
                     Err(e) => self.say(format!("{e:#}"), false),
                 }
             }
+            Do::AddTemp => match Link::decode(&v) {
+                Ok(l) => {
+                    self.goto(0);
+                    let tx = self.tx.clone();
+                    self.job("connexion", async move {
+                        let (_, h) = agent::temporary(&l.encode()).await?;
+                        let _ = tx.send(Msg::Held(h));
+                        Ok("Session temporaire ouverte : elle se ferme avec cette fenêtre".into())
+                    });
+                }
+                Err(e) => self.say(format!("{e:#}"), false),
+            },
             Do::Start => match Link::decode(&v) {
                 Ok(l) => {
                     self.cfg.join = l.encode();
@@ -592,6 +617,9 @@ impl App {
             for p in l.pcs.iter().filter(|_| l.online) {
                 let old = self.update.as_ref().is_some_and(|u| update::newer(&u.version, &p.version)) || update::newer(VERSION, &p.version);
                 items.push(it(format!("Mettre à jour PC-Link sur {}", p.name), format!("version {}{}", p.version, if old { ", ancienne" } else { "" }), Do::AskUpdate(p.name.clone())));
+            }
+            if l.temp {
+                items.push(it("Garder ce PC", "ne plus le déconnecter à la fermeture", Do::Keep(l.code.clone())));
             }
             items.push(it("Déconnecter", "retire ses disques", Do::Disconnect(l.id.clone())));
         } else {
@@ -664,6 +692,7 @@ impl App {
                     Err(e) => self.say(e, false),
                 }
             }
+            Msg::Held(h) => self.held.push(h),
             Msg::Found(f) => {
                 self.scanning = false;
                 self.found = Some(f);
@@ -912,7 +941,7 @@ impl App {
             put(f, l, &mut y, vec![Span::styled("par le Wi-Fi.", st(DIM))]);
         }
         for k in self.s.agent.links.iter().filter(|k| k.on).chain(self.s.agent.links.iter().filter(|k| !k.on)) {
-            let state = if k.online { format!("{}, {} ms", k.route, k.ms) } else { k.message.clone() };
+            let state = if k.online { format!("{}{}, {} ms", if k.temp { "temporaire, " } else { "" }, k.route, k.ms) } else { k.message.clone() };
             put(f, l, &mut y, vec![Span::styled(format!("{} {:<16} ", dot(k.online), cut(&k.name, 16)), bold()), Span::styled(cut(&state, w.saturating_sub(19)), st(MID))]);
             for p in k.pcs.iter().filter(|_| k.online) {
                 if k.pcs.len() > 1 {
@@ -1131,11 +1160,14 @@ fn feed(rt: &Handle, tx: Sender<Msg>) -> tokio::task::JoinHandle<()> {
     })
 }
 
-pub fn run(rt: &Handle, page: usize) -> Result<()> {
+pub fn run(rt: &Handle, page: usize, temp: Option<String>) -> Result<()> {
     let mut tui = Tui::enter()?;
     let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
     let mut app = App::new(rt.clone(), tx.clone());
     app.goto(page);
+    if let Some(c) = temp {
+        app.submit(Do::AddTemp, c);
+    }
     let mut poll = feed(rt, tx.clone());
     std::thread::spawn(move || {
         if let Some(r) = update::check_quietly() {
