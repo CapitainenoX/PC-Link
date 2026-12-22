@@ -219,7 +219,9 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
         "watch-console" => console::watch(rest.first().and_then(|p| p.parse().ok()).context("PID ?")?)?,
         "terminals" | "screen" | "type" => {
             let o = Opts::parse(rest, &VALUED, true)?;
-            let (code, pc) = (o.code(), o.get("pc"));
+            // The two that only look never take a code: allowed without a check for an AI, they must
+            // not be able to reach a PC the user did not connect.
+            let (code, pc) = (if cmd == "type" { o.code() } else { String::new() }, o.get("pc"));
             if cmd == "terminals" {
                 for (p, t) in rt.block_on(cli::terminals(&code))? {
                     println!("{:<8} {:<16} {}{}", term_name(t.id), p, t.title, if t.foreign { "  (déjà ouvert là-bas)" } else { "" });

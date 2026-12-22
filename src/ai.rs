@@ -137,11 +137,9 @@ fn edit(p: &Path, change: impl FnOnce(&mut Value) -> Result<bool>) -> Result<boo
     }
     std::fs::create_dir_all(p.parent().context("dossier")?)?;
     if let Some(o) = &old {
-        std::fs::write(p.with_file_name("settings.avant-pclink.json"), o).context("copie de sauvegarde")?;
+        crate::common::write_private(&p.with_file_name("settings.avant-pclink.json"), o).context("copie de sauvegarde")?;
     }
-    let tmp = p.with_file_name("settings.json.pclink-tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(&v)? + "\n")?;
-    std::fs::rename(&tmp, p)?;
+    crate::common::write_private(p, serde_json::to_string_pretty(&v)? + "\n")?;
     Ok(true)
 }
 

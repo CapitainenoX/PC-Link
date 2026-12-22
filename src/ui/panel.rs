@@ -56,7 +56,7 @@ enum Do {
     Setup,
     Prompt,
     Claude,
-    ClaudeOn,
+    ClaudeOn(Vec<String>),
     ClaudeOff,
     CheckUpdate,
     Update,
@@ -521,7 +521,7 @@ impl App {
                 }
                 let mut items = vec![];
                 if !pcs.is_empty() {
-                    items.push(it(if self.s.claude { "Mettre à jour le réglage" } else { "Oui, régler Claude Code" }, "", Do::ClaudeOn));
+                    items.push(it(if self.s.claude { "Mettre à jour le réglage" } else { "Oui, régler Claude Code" }, "", Do::ClaudeOn(pcs.clone())));
                 }
                 if self.s.claude {
                     items.push(it("Retirer le réglage", "", Do::ClaudeOff));
@@ -540,9 +540,9 @@ impl App {
                     sel: 0,
                 });
             }
-            Do::ClaudeOn => {
+            // Exactly the PCs shown when the user said yes.
+            Do::ClaudeOn(pcs) => {
                 self.pop = None;
-                let pcs = ai::names(&self.s.agent.links);
                 self.job("réglage de Claude Code", async move { ai::claude_setup(&ai::claude_file(), &pcs) });
             }
             Do::ClaudeOff => {
