@@ -11,6 +11,10 @@ One `pclink.exe` for Windows 7, 10 and 11 (64-bit). No admin rights, no account,
 2. **On the PC to share**: *Partager ce PC* → *Démarrer* → *Copier le code*.
 3. **On your PC**: *Me connecter avec un code* → paste. Its disks appear as drives (`Z:`, `Y:`…).
 
+*Réglages* → *Affichage* sets how much the panel shows: **simple** (share, connect), **moyen** (adds
+accesses, local network, dashboard) or **avancé** (everything). It only hides things; whatever is set up
+keeps working.
+
 **F2** switches between the home page and the live dashboard (state, gauges, traffic).
 
 You can close the window on both sides: sharing and connections keep running in the background.
@@ -116,7 +120,7 @@ because a stolen code is a reason to change it. In the panel: *Accès* → *grou
 
 ## Different codes for different people
 
-One PC can hand out several codes, each with its own folders, limits and rights: *Accès* (key 7), or
+One PC can hand out several codes, each with its own folders, limits and rights: *Accès* (medium and advanced modes), or
 `pclink access`. Each code can be copied, renewed, paused or deleted alone; the others notice nothing.
 
 | Level | Can do |

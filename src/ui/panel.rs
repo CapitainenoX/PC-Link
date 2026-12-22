@@ -74,8 +74,46 @@ enum Do {
     FolderLimit(Box<Access>, usize),
     Order(&'static str, String),
     AskDelete(Box<Access>),
+    AskMode,
+    SetMode(Mode),
     Decide(u64, bool),
     Close,
+}
+
+/// How much the panel shows. Nothing stops working in a lower mode: it is only out of sight.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
+enum Mode {
+    Simple,
+    Medium,
+    Advanced,
+}
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Mode::Simple => "simple",
+            Mode::Medium => "moyen",
+            Mode::Advanced => "avancé",
+        }
+    }
+    fn pages(self) -> &'static [usize] {
+        match self {
+            Mode::Simple => &[0, 1, 2, 5],
+            Mode::Medium => &[0, 1, 2, 3, 6, 5],
+            Mode::Advanced => &[0, 1, 2, 3, 4, 5, 6],
+        }
+    }
+    fn load() -> Mode {
+        load_json("panel.json").unwrap_or(Mode::Advanced)
+    }
+}
+
+/// First mode in which an action is offered.
+fn since(a: &Do) -> Mode {
+    match a {
+        Do::ShowCode | Do::FileCode | Do::NewCode | Do::AddTemp | Do::Page(3) | Do::Page(6) | Do::Setup | Do::Prompt | Do::CopyText(_) | Do::Manage(_) => Mode::Medium,
+        Do::Route | Do::Group | Do::Claude => Mode::Advanced,
+        _ => Mode::Simple,
+    }
 }
 
 #[derive(Clone)]
@@ -153,6 +191,7 @@ struct App {
     again: Option<String>,
     /// Last configuration seen, to follow changes made elsewhere without losing edits made here.
     seen_cfg: Option<Config>,
+    mode: Mode,
 }
 
 fn onoff(b: bool) -> &'static str {
@@ -178,6 +217,7 @@ impl App {
             manage: Default::default(),
             again: None,
             seen_cfg: None,
+            mode: Mode::load(),
             sel: 0,
             cfg: Config { accesses: vec![], ..Config::load().unwrap_or_default() },
             show: false,
@@ -481,6 +521,7 @@ impl App {
                     v.push(it(format!("{} Démarrage automatique", onoff(self.s.auto)), "partage et connexions reviennent à l'ouverture de session", Do::Auto));
                     v.push(it("Optimiser Windows (admin)", "fichiers de plus de 50 Mo, pare-feu du réseau local", Do::Setup));
                 }
+                v.push(it("Affichage", format!("mode {} : simple, moyen ou avancé", self.mode.name()), Do::AskMode));
                 v.push(it("Copier le prompt pour une IA", "lui explique PC-Link et tes PC : colle-le dans la conversation", Do::Prompt));
                 v.push(it(format!("{} Claude Code en mode auto", onoff(self.s.claude)), if self.s.claude { "réglé : Entrée pour mettre à jour ou retirer" } else { "le régler pour qu'il puisse travailler sur tes PC" }, Do::Claude));
                 v.push(match &self.update {
@@ -507,6 +548,9 @@ impl App {
             }
             _ => {}
         }
+        // A setting that is in use stays visible, whatever the mode.
+        let special = self.page == 1 && self.cfg.route != "internet";
+        v.retain(|i| since(&i.act) <= self.mode || (special && matches!(i.act, Do::Route | Do::Group)));
         v
     }
 
@@ -645,6 +689,25 @@ impl App {
                     .await;
                     let _ = tx.send(Msg::Code(name, r.map_err(|e| format!("{e:#}"))));
                 });
+            }
+            Do::AskMode => {
+                let row = |m: Mode, d: &str| it(format!("{} Mode {}", if m == self.mode { "[x]" } else { "[ ]" }, m.name()), d, Do::SetMode(m));
+                self.pop = Some(Pop::Menu {
+                    title: "Affichage".into(),
+                    text: vec!["Change seulement ce qui est montré. Tout ce qui est réglé continue de marcher.".into()],
+                    items: vec![row(Mode::Simple, "partager, se connecter"), row(Mode::Medium, "+ accès, réseau, tableau de bord"), row(Mode::Advanced, "tout"), it("Retour", "", Do::Close)],
+                    sel: self.mode as usize,
+                });
+            }
+            Do::SetMode(m) => {
+                self.pop = None;
+                self.mode = m;
+                save_json("panel.json", &m);
+                if m == Mode::Simple {
+                    self.dash = false;
+                }
+                self.goto(5);
+                self.say(format!("Mode {}", m.name()), true);
             }
             Do::Manage(pc) => {
                 self.pop = None;
@@ -891,6 +954,7 @@ impl App {
             items.push(it("Connecter", "", Do::Connect(l.code.clone())));
         }
         items.push(it("Copier son code", "", Do::CopyText(l.code.clone())));
+        items.retain(|i| since(&i.act) <= self.mode);
         items.push(it("Oublier ce PC", "", Do::Forget(l.id.clone())));
         items.push(it("Retour", "", Do::Close));
         self.pop = Some(Pop::Menu { title: l.name.clone(), text: vec![l.message.clone()], items, sel: 0 });
@@ -1078,19 +1142,24 @@ impl App {
             KeyCode::Char(c) => KeyCode::Char("&é\"'(-è".chars().position(|x| x == c).map_or(c, |i| (b'1' + i as u8) as char)),
             c => c,
         };
-        let turn = |p: usize, d: usize| (p + d) % PAGES.len();
+        let shown = self.mode.pages();
+        let turn = |p: usize, d: usize| shown[(shown.iter().position(|x| *x == p).unwrap_or(0) + d) % shown.len()];
         match code {
             KeyCode::Char('q') => return true,
-            KeyCode::F(2) => {
+            KeyCode::F(2) if self.mode > Mode::Simple => {
                 self.dash = self.page != 0 || !self.dash;
                 self.goto(0);
             }
             KeyCode::Esc if self.page == 0 && self.dash => self.dash = false,
             KeyCode::Esc if self.page == 0 => return true,
             KeyCode::Esc => self.goto(0),
-            KeyCode::Left | KeyCode::BackTab => self.goto(turn(self.page, PAGES.len() - 1)),
+            KeyCode::Left | KeyCode::BackTab => self.goto(turn(self.page, shown.len() - 1)),
             KeyCode::Right | KeyCode::Tab => self.goto(turn(self.page, 1)),
-            KeyCode::Char(c @ '1'..='7') => self.goto(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='7') => {
+                if let Some(p) = shown.get(c as usize - '1' as usize) {
+                    self.goto(*p);
+                }
+            }
             KeyCode::PageUp => self.scroll += 10,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::Up if n > 0 => self.sel = (self.sel + n - 1) % n,
@@ -1138,12 +1207,13 @@ impl App {
         text(f, a, Span::styled(format!("{left}{}{right}", " ".repeat(pad)), sel().add_modifier(Modifier::BOLD)));
 
         // Pages in a row; short numbers when there is no room for names.
-        let full: usize = PAGES.iter().map(|p| p.chars().count() + 5).sum::<usize>() + 8;
+        let shown = self.mode.pages();
+        let full: usize = shown.iter().map(|p| PAGES[*p]).map(|p| p.chars().count() + 5).sum::<usize>() + 8;
         let mut x = a.x;
-        for (i, p) in PAGES.iter().enumerate() {
-            let p = if i == 0 && self.dash { "Tableau de bord" } else { p };
+        for (n, i) in shown.iter().copied().enumerate() {
+            let p = if i == 0 && self.dash { "Tableau de bord" } else { PAGES[i] };
             let on = i == self.page;
-            let l = if on || full <= a.width as usize { format!(" {} {p} ", i + 1) } else { format!(" {} ", i + 1) };
+            let l = if on || full <= a.width as usize { format!(" {} {p} ", n + 1) } else { format!(" {} ", n + 1) };
             let w = l.chars().count() as u16;
             let r = Rect { x, y: a.y + 1, width: w, height: 1 };
             text(f, r, Span::styled(l, if on { sel().add_modifier(Modifier::BOLD) } else { st(MID) }));
@@ -1171,6 +1241,7 @@ impl App {
         match &self.pop {
             Some(Pop::Input { .. }) => keys(f, foot, &[("Entrée", "valider"), ("Ctrl+V", "coller"), ("Échap", "annuler")]),
             Some(Pop::Number { .. }) => keys(f, foot, &[("Échap", "cacher")]),
+            _ if self.mode == Mode::Simple => keys(f, foot, &[("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("Q", "fermer")]),
             _ => keys(f, foot, &[("F2", if self.dash && self.page == 0 { "accueil" } else { "tableau de bord" }), ("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("Échap", "retour"), ("Q", "fermer")]),
         }
         self.draw_pop(f);
@@ -1578,7 +1649,8 @@ mod tests {
 
     fn app() -> (tokio::runtime::Runtime, App) {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let a = App::new(rt.handle().clone(), channel().0);
+        let mut a = App::new(rt.handle().clone(), channel().0);
+        a.mode = Mode::Advanced;
         (rt, a)
     }
     fn render(a: &mut App, w: u16, h: u16) -> Vec<String> {
@@ -1620,6 +1692,8 @@ mod tests {
         let (_rt, mut a) = app();
         a.on(Msg::Snap(Box::new(sample())));
         a.cfg.shares = vec!["D:\\un\\dossier\\vraiment\\tres\\long\\pour\\tester\\la\\coupe".into(); 9];
+        for m in [Mode::Simple, Mode::Medium, Mode::Advanced] {
+        a.mode = m;
         for (w, h) in [(120, 30), (80, 25), (60, 20), (40, 12), (20, 5), (200, 60)] {
             for p in [0, 1, 2, 4, 5, 6] {
                 a.goto(p);
@@ -1633,6 +1707,7 @@ mod tests {
                     press(&mut a, KeyCode::Down);
                 }
             }
+        }
         }
     }
 
@@ -1653,6 +1728,29 @@ mod tests {
         a.pop = None;
         assert!(!press(&mut a, KeyCode::Esc));
         assert!(a.page == 0 && press(&mut a, KeyCode::Esc), "Esc on the dashboard closes the panel");
+    }
+
+    #[test]
+    fn simple_mode_shows_the_essentials_only() {
+        let (_rt, mut a) = app();
+        a.on(Msg::Snap(Box::new(sample())));
+        a.mode = Mode::Simple;
+        let t = render(&mut a, 110, 32).join("\n");
+        assert!(t.contains("Partager ce PC") && t.contains("Mes PC") && !t.contains("Journal") && !t.contains("Accès") && !t.contains("temporaire") && !t.contains("F2"), "{t}");
+        press(&mut a, KeyCode::F(2));
+        assert!(!a.dash);
+        for _ in 0..4 {
+            press(&mut a, KeyCode::Right);
+            assert!(a.mode.pages().contains(&a.page));
+        }
+        assert_eq!(a.page, 0, "four pages, then back to the first");
+        a.goto(5);
+        assert!(a.items().iter().any(|i| i.act == Do::AskMode) && !a.items().iter().any(|i| i.act == Do::Claude));
+        // A less common way to connect stays visible when it is the one in use.
+        a.goto(1);
+        assert!(!a.items().iter().any(|i| i.act == Do::Route));
+        a.cfg.route = "lan".into();
+        assert!(a.items().iter().any(|i| i.act == Do::Route));
     }
 
     #[test]
