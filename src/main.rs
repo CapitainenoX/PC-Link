@@ -327,7 +327,7 @@ async fn connect(o: &Opts) -> Result<i32> {
         let s = agent::state().await;
         let l: Vec<_> = s.links.iter().filter(|l| ids.contains(&l.id)).collect();
         let done = |l: &agent::LinkInfo| l.message.contains("refusé") || (l.online && (o.has("no-drive") || l.drives.len() >= l.pcs.iter().map(|p| p.shares.len()).sum()));
-        if (l.len() == ids.len() && l.iter().all(|l| done(l))) || t.elapsed() > Duration::from_secs(100) {
+        if (l.len() == ids.len() && l.iter().all(|l| done(l))) || t.elapsed() > Duration::from_secs(600) {
             let mut ok = true;
             for l in l {
                 if !l.online {

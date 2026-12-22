@@ -29,7 +29,10 @@ pub fn spawn_background(args: &[&str]) -> Result<()> {
 /// Start (or restart) sharing in the background with this configuration.
 pub async fn start_server(mut cfg: Config) -> Result<Status> {
     server::Server::new(cfg.clone())?; // refuses bad folders before stopping anything
-    stop_server().await;
+    halt().await;
+    if cfg.route != "internet" {
+        crate::tunnel::stop();
+    }
     cfg.active = true;
     cfg.save();
     spawn_background(&["serve"])?;
@@ -42,7 +45,14 @@ pub async fn start_server(mut cfg: Config) -> Result<Status> {
     bail!("le partage ne démarre pas (voir pclink logs)")
 }
 
+/// Stop sharing for good, public address included.
 pub async fn stop_server() -> bool {
+    let was = halt().await;
+    crate::tunnel::stop();
+    was
+}
+
+async fn halt() -> bool {
     let Some(r) = load_json::<Running>("server.json") else { return false };
     if server::local(Head { op: "stop".into(), ..Default::default() }).await.is_err() {
         let _ = std::fs::remove_file(state_dir().join("server.json"));

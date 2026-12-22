@@ -3,10 +3,9 @@
 
 use crate::common::{self, sha256};
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
 
 /// Last release built with Go 1.20, the last Go version that runs on Windows 7 / 8.
 const LEGACY: &str = "2023.10.0";
@@ -68,7 +67,47 @@ fn download() -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Keep a tunnel open for ever. `state(address once usable, message)` reports every change.
+/// A running tunnel. It outlives the server on purpose: a new address takes Cloudflare minutes to
+/// activate, so restarting the share must keep the one that already works.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Live {
+    pid: u32,
+    port: u16,
+    url: String,
+}
+
+impl Live {
+    fn load() -> Option<Live> {
+        common::load_json::<Live>("tunnel.json").filter(|l| running(l.pid))
+    }
+}
+
+fn running(pid: u32) -> bool {
+    let mut s = sysinfo::System::new();
+    let p = sysinfo::Pid::from_u32(pid);
+    s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[p]), true);
+    s.process(p).is_some_and(|p| p.name().to_string_lossy().to_lowercase().starts_with("cloudflared"))
+}
+
+/// Local port our kept tunnel points to, if there is one.
+pub fn kept_port() -> Option<u16> {
+    Live::load().map(|l| l.port)
+}
+
+/// Close our tunnel for good (sharing stopped by the user).
+pub fn stop() {
+    if let Some(l) = Live::load() {
+        let mut s = sysinfo::System::new();
+        let p = sysinfo::Pid::from_u32(l.pid);
+        s.refresh_processes(sysinfo::ProcessesToUpdate::Some(&[p]), true);
+        if let Some(p) = s.process(p) {
+            p.kill();
+        }
+    }
+    let _ = std::fs::remove_file(common::state_dir().join("tunnel.json"));
+}
+
+/// Keep a tunnel open for ever. `state(address once known, message)` reports every change.
 pub async fn run(port: u16, state: impl Fn(Option<String>, String)) {
     let mut wait = 2;
     loop {
@@ -85,6 +124,42 @@ pub async fn run(port: u16, state: impl Fn(Option<String>, String)) {
 }
 
 async fn once(port: u16, state: &impl Fn(Option<String>, String)) -> Result<()> {
+    let live = match Live::load().filter(|l| l.port == port) {
+        Some(l) => l,
+        None => {
+            stop();
+            open(port, state).await?
+        }
+    };
+    // The code is final from here: give it at once. The local network needs nothing more, and other
+    // PCs keep trying until Cloudflare has activated the address.
+    let url = Some(live.url.clone());
+    let mut online = false;
+    let mut said = false;
+    let mut misses = 0;
+    loop {
+        if !running(live.pid) {
+            bail!("cloudflared s'est arrêté");
+        }
+        let ok = crate::transport::dial_ws(&live.url).await.is_ok();
+        if ok && !online {
+            state(url.clone(), "en ligne sur Internet".into());
+        } else if !ok && !online && !said {
+            said = true;
+            state(url.clone(), "code prêt. Wi-Fi : tout de suite. Internet : Cloudflare active l'adresse (jusqu'à quelques minutes)".into());
+        }
+        online |= ok;
+        misses = if ok { 0 } else { misses + 1 };
+        // Worked, then nothing for five minutes while this PC reaches Cloudflare: the address is dead.
+        if online && misses >= 10 && common::resolve("trycloudflare.com", 443).await.is_some() {
+            stop();
+            bail!("l'adresse ne répond plus, j'en ouvre une autre");
+        }
+        tokio::time::sleep(Duration::from_secs(if online { 30 } else { 2 })).await;
+    }
+}
+
+async fn open(port: u16, state: &impl Fn(Option<String>, String)) -> Result<Live> {
     let exe = match find() {
         Some(p) => p,
         None => {
@@ -93,68 +168,41 @@ async fn once(port: u16, state: &impl Fn(Option<String>, String)) -> Result<()> 
         }
     };
     state(None, "ouverture du tunnel Cloudflare".into());
-    let mut cmd = Command::new(exe);
-    cmd.args(["tunnel", "--no-autoupdate", "--url", &format!("http://127.0.0.1:{port}")])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
+    let log = common::state_dir().join("logs").join("cloudflared.log");
+    let _ = std::fs::create_dir_all(log.parent().unwrap());
+    let _ = std::fs::remove_file(&log);
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["tunnel", "--no-autoupdate", "--logfile"]).arg(&log).args(["--url", &format!("http://127.0.0.1:{port}")]);
+    cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     #[cfg(windows)]
-    cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    let mut child = cmd.spawn().context("lancement de cloudflared")?;
-    #[cfg(windows)]
-    kill_with_parent(&child);
-    let mut lines = BufReader::new(child.stderr.take().unwrap()).lines();
-    let (mut url, mut linked, mut last_err) = (None, false, String::new());
-    let mut online = false;
-    let mut tick = tokio::time::interval(Duration::from_millis(1000));
-    loop {
-        tokio::select! {
-            l = lines.next_line() => {
-                let Ok(Some(l)) = l else { break };
-                if url.is_none() { url = extract_url(&l); }
-                if l.contains(" ERR ") { last_err = l.split(" ERR ").nth(1).unwrap_or("").chars().take(160).collect(); }
-                if l.contains("Registered tunnel connection") && !linked {
-                    linked = true;
-                    if url.is_some() { state(None, "l'adresse se propage (quelques secondes à 1 min)".into()); }
-                }
-            }
-            // The name must exist in DNS before the code is worth giving.
-            _ = tick.tick(), if linked && !online && url.is_some() => {
-                let u = url.clone().unwrap();
-                if common::doh(u.trim_start_matches("https://")).await.is_some() {
-                    online = true;
-                    state(Some(u), "en ligne sur Internet".into());
-                }
-            }
-        }
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_0200); // no window, not stopped by our Ctrl+C
     }
-    let _ = child.kill().await;
-    bail!("cloudflared s'est arrêté{}", if last_err.is_empty() { String::new() } else { format!(" ({last_err})") })
-}
-
-/// Put cloudflared in a kill-on-close job: it dies with us even if we are killed hard.
-#[cfg(windows)]
-fn kill_with_parent(child: &Child) {
-    use windows_sys::Win32::System::JobObjects::*;
-    let Some(h) = child.raw_handle() else { return };
-    unsafe {
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return;
+    let mut child = cmd.spawn().context("lancement de cloudflared")?;
+    let t = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let text = std::fs::read(&log).map(|b| String::from_utf8_lossy(&b).to_string()).unwrap_or_default();
+        let url = text.lines().find_map(extract_url);
+        if let Some(url) = url.filter(|_| text.contains("Registered tunnel connection")) {
+            let l = Live { pid: child.id(), port, url };
+            common::save_json("tunnel.json", &l);
+            return Ok(l);
         }
-        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        SetInformationJobObject(job, JobObjectExtendedLimitInformation, &info as *const _ as _, std::mem::size_of_val(&info) as u32);
-        AssignProcessToJobObject(job, h as _);
-        // The job handle is intentionally leaked: closing it (at our exit) kills cloudflared.
+        let gone = child.try_wait()?.is_some();
+        if gone || t.elapsed() > Duration::from_secs(90) {
+            let _ = child.kill();
+            let why: String = text.lines().rev().find(|l| l.contains("\"error\"")).unwrap_or("").chars().take(300).collect();
+            bail!("Cloudflare n'a pas ouvert le tunnel {why}");
+        }
     }
 }
 
 fn extract_url(line: &str) -> Option<String> {
     let i = line.find("https://")?;
     let rest = &line[i..];
-    let end = rest.find(|c: char| c.is_whitespace() || c == '|').unwrap_or(rest.len());
+    let end = rest.find(|c: char| c.is_whitespace() || c == '|' || c == '"' || c == '\\').unwrap_or(rest.len());
     let u = &rest[..end];
     (u.ends_with(".trycloudflare.com") && !u.starts_with("https://api.")).then(|| u.to_string())
 }

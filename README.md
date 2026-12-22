@@ -112,9 +112,11 @@ because a stolen code is a reason to change it. In the panel: *Accès* → *grou
 ## Good to know
 
 - On the same network, PC-Link connects directly instead of going through the Internet.
-- A quick Cloudflare tunnel gets a new address each time sharing restarts, so the code changes too.
-  The key does not: PCs on the same network find each other anyway. *Démarrage automatique* brings
-  sharing and connections back at logon.
+- The code is ready in seconds and works at once on the same network. Over the Internet, Cloudflare
+  may take a few minutes to activate a new address; the other PC keeps trying and connects by itself.
+- The address, and so the code, stays the same when sharing is restarted. It changes after a reboot or
+  *Arrêter le partage*. PCs on the same network find each other anyway. *Démarrage automatique*
+  brings sharing and connections back at logon.
 - Files over 50 MB on a drive need *Optimiser Windows* once (admin), a limit of Windows itself.
   `pclink put` / `get` have no limit.
 - Thousands of small files are slower on a drive than on a local disk: build on the remote PC.

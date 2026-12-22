@@ -424,6 +424,7 @@ impl Server {
         let key = *self.key.lock();
         let (ns, hello) = match handshake_server(wire, &key).await {
             Ok(x) => x,
+            Err(e) if e.to_string() == "fermé" => return, // our own reachability check
             Err(e) => return log("WARN", format!("connexion refusée ({from}) : {e:#}")),
         };
         let mux = self.spawn_mux(ns, false, local);
@@ -1050,7 +1051,14 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
         _ => {
             // Cloudflare only ever sees this port, and only encrypted bytes go through it.
-            let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+            let ws = match crate::tunnel::kept_port() {
+                Some(p) => tokio::net::TcpListener::bind(("127.0.0.1", p)).await.ok(),
+                None => None,
+            };
+            let ws = match ws {
+                Some(l) => l,
+                None => tokio::net::TcpListener::bind("127.0.0.1:0").await?,
+            };
             let wport = ws.local_addr()?.port();
             let s4 = st.clone();
             tokio::spawn(async move {

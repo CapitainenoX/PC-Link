@@ -343,9 +343,12 @@ fn tls() -> &'static tokio_rustls::TlsConnector {
     })
 }
 
-async fn dial_ws(base: &str) -> Result<Wire> {
+pub async fn dial_ws(base: &str) -> Result<Wire> {
     let host = base.trim_start_matches("https://").trim_end_matches('/').to_string();
-    let a = crate::common::resolve(&host, 443).await.context("adresse introuvable : le serveur est arrêté, ou il vient de démarrer (attends 1 min)")?;
+    // Every Cloudflare entry point serves every address. Going through a well-known one avoids waiting
+    // for the new name to reach DNS resolvers, which also remember "does not exist" for a while.
+    let name = if host.ends_with(".trycloudflare.com") { "trycloudflare.com" } else { &host };
+    let a = crate::common::resolve(name, 443).await.context("pas d'accès à Internet")?;
     let s = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(a)).await.context("pas de réponse")??;
     let _ = s.set_nodelay(true);
     let (ws, _) = tokio::time::timeout(Duration::from_secs(15), async {
@@ -356,7 +359,7 @@ async fn dial_ws(base: &str) -> Result<Wire> {
     .context("pas de réponse")?
     .map_err(|e| {
         let m = e.to_string();
-        if m.contains("530") || m.contains("502") || m.contains("404") { anyhow!("hors ligne : PC-Link ne tourne pas sur l'autre PC") } else { anyhow!(m) }
+        if m.contains("530") || m.contains("502") || m.contains("404") { anyhow!("pas encore joignable par Internet : l'adresse est neuve (jusqu'à quelques minutes), ou PC-Link est arrêté là-bas. Je réessaie") } else { anyhow!(m) }
     })?;
     Ok(ws_wire(ws))
 }
