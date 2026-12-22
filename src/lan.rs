@@ -237,6 +237,21 @@ pub async fn give_code<F: Future<Output = Result<String>>>(mut wire: Wire, aes: 
 mod tests {
     use super::*;
     #[tokio::test]
+    async fn pushed_to_the_old_encryption_is_refused() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // Somebody in between drops the AES request, so that the client falls back.
+            drop(l.accept().await.unwrap());
+            let mut w = tcp_wire(l.accept().await.unwrap().0);
+            assert_eq!(recv(&mut w, 5).await.unwrap().as_ref(), b"P");
+            give_code(w, false, |_, _| async { Ok("secret".into()) }).await
+        });
+        assert!(request_code(addr, |_| panic!("no number may be shown")).await.is_err());
+        assert!(srv.await.unwrap().is_err());
+    }
+
+    #[tokio::test]
     async fn pairing_shows_the_same_number() {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
