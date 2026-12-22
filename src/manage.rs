@@ -282,7 +282,7 @@ pub fn repair() {
         return;
     }
     #[cfg(windows)]
-    if reg::get(&reg::uninstall(), "InstallLocation").is_some() {
+    if reg::get(&reg::uninstall(), "InstallLocation").is_some_and(|d| PathBuf::from(d) == install_dir()) {
         let r = if installed() {
             let r = command();
             if start_menu().is_file() { r } else { r.and_then(|_| shortcut(&installed_exe(), &start_menu())) }
