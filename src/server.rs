@@ -1161,6 +1161,8 @@ pub async fn run(cfg: Config) -> Result<()> {
                         if let Ok(ws) = tokio::net::TcpListener::bind(("127.0.0.1", p)).await {
                             log("INFO", "l'ancienne adresse Cloudflare reste valable");
                             serve_ws(&st, ws);
+                        } else {
+                            crate::tunnel::stop(); // never leave an address leading to a port that is not ours
                         }
                     }
                     let s5 = st.clone();
@@ -1188,9 +1190,9 @@ pub async fn run(cfg: Config) -> Result<()> {
     if let Some(t) = tunnel {
         t.abort();
         let _ = t.await; // an unfinished opening cleans up after itself
-        if !st.restarting.load(Relaxed) {
-            crate::tunnel::stop();
-        }
+    }
+    if !st.restarting.load(Relaxed) {
+        crate::tunnel::stop();
     }
     for (_, m) in st.muxes.lock().drain(..) {
         m.close();
