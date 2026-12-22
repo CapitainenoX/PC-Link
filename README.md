@@ -11,6 +11,8 @@ One `pclink.exe` for Windows 7, 10 and 11 (64-bit). No admin rights, no account,
 2. **On the PC to share**: *Partager ce PC* → *Démarrer* → *Copier le code*.
 3. **On your PC**: *Me connecter avec un code* → paste. Its disks appear as drives (`Z:`, `Y:`…).
 
+**F2** switches between the home page and the live dashboard (state, gauges, traffic).
+
 You can close the window on both sides: sharing and connections keep running in the background.
 
 *Installer PC-Link sur ce PC* adds the Start menu entry and the `pclink` command everywhere.

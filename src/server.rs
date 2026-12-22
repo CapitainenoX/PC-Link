@@ -413,6 +413,7 @@ impl Server {
                 .collect(),
             terminal: self.cfg.terminal,
             terms: self.term_list(),
+            base: self.base.borrow().0.clone().filter(|b| b.starts_with("iroh:")).unwrap_or_default(),
         }
     }
 
@@ -591,6 +592,8 @@ impl Server {
             "update" => {
                 // Only ever an official, newer release: `update` checks its fingerprint.
                 log("INFO", "mise à jour demandée à distance");
+                let (base, before) = self.base.borrow().clone();
+                self.base.send_replace((base.clone(), "mise à jour en cours, PC-Link redémarre tout seul".into()));
                 let r = tokio::task::spawn_blocking(|| match crate::update::check() {
                     Ok(Some(r)) => crate::update::apply(&r).map(|_| r.version),
                     Ok(None) => Err(anyhow!("ce PC a déjà la dernière version ({VERSION})")),
@@ -603,7 +606,10 @@ impl Server {
                         crate::manage::spawn_background(&["restart"])?;
                         json!({ "version": v })
                     }
-                    Err(e) => json!({ "err": format!("{e:#}") }),
+                    Err(e) => {
+                        self.base.send_replace((base, before));
+                        json!({ "err": format!("{e:#}") })
+                    }
                 }
             }
             "rotate" => json!({"code": self.rotate()}),
@@ -813,11 +819,14 @@ impl Server {
         tokio::spawn(async move { pump(T_OUT, &mut stdout, otx).await });
         tokio::spawn(async move { pump(T_ERR, &mut stderr, o2).await });
         let mut input = frames(rd);
+        let mut first = ps;
         let (mut open, mut listening) = (true, true);
         let mut code = None;
         while open {
             tokio::select! {
                 o = orx.recv() => match o {
+                    // PowerShell 2.0 starts its output with an invisible mark that breaks comparisons.
+                    Some((T_OUT, d)) if std::mem::take(&mut first) && d.starts_with(b"\xEF\xBB\xBF") => if write_frame(&mut wr, T_OUT, &d[3..]).await.is_err() { kill_tree(&mut child).await; return Ok(()) },
                     Some((t, d)) => if write_frame(&mut wr, t, &d).await.is_err() { kill_tree(&mut child).await; return Ok(()) },
                     None => open = false,
                 },

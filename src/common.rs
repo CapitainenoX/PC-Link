@@ -156,6 +156,8 @@ pub struct Pc {
     pub shares: Vec<Share>,
     pub terminal: bool,
     pub terms: Vec<Term>,
+    /// Lasting address of the PC that answers the code; clients save it in place of an older one.
+    pub base: String,
 }
 
 impl Pc {

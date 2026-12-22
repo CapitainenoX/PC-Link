@@ -74,6 +74,8 @@ pub struct LinkInfo {
     pub on: bool,
     /// Lasts only as long as the window that opened it.
     pub temp: bool,
+    /// PC being updated right now, if any.
+    pub updating: String,
     pub online: bool,
     pub message: String,
     pub route: String,
@@ -85,6 +87,8 @@ pub struct LinkInfo {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct State {
+    /// Version of the background program (empty before 0.3.1).
+    pub version: String,
     pub links: Vec<LinkInfo>,
     pub up: u64,
     pub down: u64,
@@ -99,6 +103,8 @@ struct Conn {
     link: Link,
     want_drives: bool,
     temp: std::sync::atomic::AtomicBool,
+    /// (PC, version it had, since when)
+    updating: Mutex<Option<(String, String, Instant)>>,
     info: Mutex<LinkInfo>,
     mux: watch::Sender<Option<Mux>>,
     drives: Mutex<BTreeMap<(String, String), Mounted>>,
@@ -164,6 +170,7 @@ impl Agent {
             link,
             want_drives: drives,
             temp: temp.into(),
+            updating: Mutex::new(None),
             mux: watch::channel(None).0,
             drives: Default::default(),
             stop: watch::channel(false).0,
@@ -267,6 +274,13 @@ impl Agent {
                         }
                         i.pcs = pcs.clone();
                     }
+                    // The server now has a lasting address: remember it for next time.
+                    if let Some(b) = pcs.first().map(|p| p.base.clone()).filter(|b| b.starts_with("iroh:") && *b != c.link.base) {
+                        let code = Link { base: b, key: c.link.key }.encode();
+                        if Link::decode(&code).is_ok() && std::mem::replace(&mut c.info.lock().code, code.clone()) != code {
+                            self.save();
+                        }
+                    }
                     if first {
                         first = false;
                         c.mux.send_replace(Some(m.clone()));
@@ -355,6 +369,16 @@ impl Agent {
             .iter()
             .map(|c| {
                 let mut i = c.info.lock().clone();
+                let mut u = c.updating.lock();
+                // Over once the PC is back with another version, or after a while without news.
+                if u.as_ref().is_some_and(|(pc, old, t)| t.elapsed() > Duration::from_secs(300) || i.pcs.iter().any(|p| i.online && p.name == *pc && p.version != *old)) {
+                    *u = None;
+                }
+                if let Some((pc, _, t)) = &*u {
+                    i.updating = pc.clone();
+                    i.message = format!("mise à jour en cours… {} s", t.elapsed().as_secs());
+                }
+                drop(u);
                 i.drives = c.drives.lock().values().map(|d| d.info.clone()).collect();
                 i
             })
@@ -367,7 +391,7 @@ impl Agent {
                 }
             }
         }
-        State { links, up: TX.load(Relaxed), down: RX.load(Relaxed) }
+        State { version: VERSION.into(), links, up: TX.load(Relaxed), down: RX.load(Relaxed) }
     }
 
     /// Which PC a request is for: named, else the drive it was typed on, else the first with a terminal.
@@ -437,6 +461,7 @@ impl Agent {
                 Some((c, p))
             }).with_context(|| format!("{name} n'est pas connecté"))?
         };
+        *c.updating.lock() = Some((pc.name.clone(), pc.version.clone(), Instant::now()));
         let m = c.mux(20).await?;
         if !crate::update::newer("0.3.0", &pc.version) {
             let s = m.open(&Head { to: pc.name.clone(), op: "update".into(), ..Default::default() }).await?;
@@ -482,6 +507,9 @@ impl Agent {
             // Unless it was closed meanwhile (a temporary session must not come back).
             if self.conns.lock().iter().any(|x| Arc::ptr_eq(x, &c)) && !*c.stop.borrow() {
                 self.add(&new.unwrap(), &pc.name, c.want_drives, c.temp.load(Relaxed))?;
+                if let Some(n) = self.conns.lock().iter().find(|x| x.link.id() == c.link.id()) {
+                    *n.updating.lock() = c.updating.lock().clone();
+                }
             }
         }
         Ok(format!("{} est mis à jour : il revient dans quelques secondes", pc.name))
@@ -540,7 +568,15 @@ impl Agent {
                 save_json("pcs.json", &v);
                 Ok(json!({}))
             }
-            "update" => self.update(&r.pc).await.map(|m| json!({ "message": m })),
+            "update" => {
+                let u = self.update(&r.pc).await;
+                if u.is_err() {
+                    for c in self.conns.lock().iter() {
+                        *c.updating.lock() = None;
+                    }
+                }
+                u.map(|m| json!({ "message": m }))
+            }
             "stop" => {
                 self.stop.send_replace(true);
                 Ok(json!({}))
@@ -634,8 +670,20 @@ pub async fn temporary(code: &str) -> Result<(String, BoxIo)> {
 }
 
 pub async fn ensure() -> Result<()> {
-    if call(Req { op: "state".into(), ..Default::default() }).await.is_ok() {
-        return Ok(());
+    if let Ok(v) = call(Req { op: "state".into(), ..Default::default() }).await {
+        // Left running by an older PC-Link: it would not understand newer requests.
+        if !crate::update::newer(VERSION, v["version"].as_str().unwrap_or("0")) {
+            return Ok(());
+        }
+        log("INFO", "ancien PC-Link en arrière-plan : je le remplace");
+        let _ = call(Req { op: "stop".into(), ..Default::default() }).await;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if call(Req { op: "state".into(), ..Default::default() }).await.is_err() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await; // drives are given back
     }
     crate::manage::spawn_background(&["agent"])?;
     for _ in 0..250 {

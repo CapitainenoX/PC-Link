@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
-const PAGES: [&str; 6] = ["Tableau de bord", "Partager ce PC", "Mes PC", "PC du réseau", "Journal", "Réglages"];
+const PAGES: [&str; 6] = ["Accueil", "Partager ce PC", "Mes PC", "PC du réseau", "Journal", "Réglages"];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Do {
@@ -124,6 +124,8 @@ struct App {
     enter: Option<Instant>,
     /// Temporary PCs: dropped, so disconnected, when this window closes.
     held: Vec<crate::transport::BoxIo>,
+    /// The dashboard, in place of the home page (F2).
+    dash: bool,
 }
 
 fn onoff(b: bool) -> &'static str {
@@ -145,6 +147,7 @@ impl App {
             last: None,
             enter: None,
             held: vec![],
+            dash: false,
             sel: 0,
             cfg: Config::load().unwrap_or_default(),
             show: false,
@@ -322,6 +325,7 @@ impl App {
                         w
                     };
                     let detail = match (l.online, &l.pcs[..]) {
+                        _ if !l.updating.is_empty() => format!("{} : {}", l.updating, l.message),
                         (true, [one]) => format!("{} ms   {}", l.ms, what(one)),
                         (true, _) => format!("{}, {} ms", l.message, l.ms),
                         _ => l.message.clone(),
@@ -661,7 +665,7 @@ impl App {
                     if self.hist.len() > 240 {
                         self.hist.pop_front();
                     }
-                    moving = self.page == 0;
+                    moving = self.page == 0 && self.dash;
                 }
                 self.last = Some((Instant::now(), rx, tx));
                 let first = !self.ready;
@@ -791,6 +795,11 @@ impl App {
         let turn = |p: usize, d: usize| (p + d) % PAGES.len();
         match code {
             KeyCode::Char('q') => return true,
+            KeyCode::F(2) => {
+                self.dash = self.page != 0 || !self.dash;
+                self.goto(0);
+            }
+            KeyCode::Esc if self.page == 0 && self.dash => self.dash = false,
             KeyCode::Esc if self.page == 0 => return true,
             KeyCode::Esc => self.goto(0),
             KeyCode::Left | KeyCode::BackTab => self.goto(turn(self.page, PAGES.len() - 1)),
@@ -843,9 +852,10 @@ impl App {
         text(f, a, Span::styled(format!("{left}{}{right}", " ".repeat(pad)), sel().add_modifier(Modifier::BOLD)));
 
         // Pages in a row; short numbers when there is no room for names.
-        let full: usize = PAGES.iter().map(|p| p.chars().count() + 5).sum();
+        let full: usize = PAGES.iter().map(|p| p.chars().count() + 5).sum::<usize>() + 8;
         let mut x = a.x;
         for (i, p) in PAGES.iter().enumerate() {
+            let p = if i == 0 && self.dash { "Tableau de bord" } else { p };
             let on = i == self.page;
             let l = if on || full <= a.width as usize { format!(" {} {p} ", i + 1) } else { format!(" {} ", i + 1) };
             let w = l.chars().count() as u16;
@@ -855,7 +865,7 @@ impl App {
             x += w + if full <= a.width as usize { 1 } else { 0 };
         }
         let body = Rect { y: a.y + 2, height: a.height - 4, ..a };
-        if self.page == 0 && a.width >= 90 && a.height >= 24 {
+        if self.page == 0 && self.dash && a.width >= 90 && a.height >= 24 {
             self.draw_dash(f, body);
         } else {
             let b = frame(PAGES[self.page], true);
@@ -875,7 +885,7 @@ impl App {
         match &self.pop {
             Some(Pop::Input { .. }) => keys(f, foot, &[("Entrée", "valider"), ("Ctrl+V", "coller"), ("Échap", "annuler")]),
             Some(Pop::Number { .. }) => keys(f, foot, &[("Échap", "cacher")]),
-            _ => keys(f, foot, &[("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("Échap", "retour"), ("Q", "fermer")]),
+            _ => keys(f, foot, &[("F2", if self.dash && self.page == 0 { "accueil" } else { "tableau de bord" }), ("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("Échap", "retour"), ("Q", "fermer")]),
         }
         self.draw_pop(f);
     }
@@ -941,7 +951,7 @@ impl App {
             put(f, l, &mut y, vec![Span::styled("par le Wi-Fi.", st(DIM))]);
         }
         for k in self.s.agent.links.iter().filter(|k| k.on).chain(self.s.agent.links.iter().filter(|k| !k.on)) {
-            let state = if k.online { format!("{}{}, {} ms", if k.temp { "temporaire, " } else { "" }, k.route, k.ms) } else { k.message.clone() };
+            let state = if !k.updating.is_empty() { format!("{} : {}", k.updating, k.message) } else if k.online { format!("{}{}, {} ms", if k.temp { "temporaire, " } else { "" }, k.route, k.ms) } else { k.message.clone() };
             put(f, l, &mut y, vec![Span::styled(format!("{} {:<16} ", dot(k.online), cut(&k.name, 16)), bold()), Span::styled(cut(&state, w.saturating_sub(19)), st(MID))]);
             for p in k.pcs.iter().filter(|_| k.online) {
                 if k.pcs.len() > 1 {
@@ -1165,6 +1175,12 @@ pub fn run(rt: &Handle, page: usize, temp: Option<String>) -> Result<()> {
     let (tx, rx): (Sender<Msg>, Receiver<Msg>) = channel();
     let mut app = App::new(rt.clone(), tx.clone());
     app.goto(page);
+    // A background program left by an older version would answer "unknown" to what is new here.
+    app.rt.spawn(async {
+        if agent::call(Req { op: "state".into(), ..Default::default() }).await.is_ok() {
+            let _ = agent::ensure().await;
+        }
+    });
     if let Some(c) = temp {
         app.submit(Do::AddTemp, c);
     }
@@ -1343,6 +1359,8 @@ mod tests {
         for i in 0..30u64 {
             a.hist.push_back((i * 40_000, 5_000));
         }
+        assert!(render(&mut a, 110, 32).join("\n").contains("tes autres PC"), "home first");
+        press(&mut a, KeyCode::F(2));
         let t = render(&mut a, 110, 32).join("\n");
         assert!(t.contains("MES PC") && t.contains("30.0 Go libres (max 50.0 Go)") && t.contains("TRAFIC") && t.contains("QUE FAIRE"), "{t}");
         // Any keys, very fast, never crash nor start two jobs.
