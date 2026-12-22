@@ -49,6 +49,10 @@ fn identity() -> SecretKey {
     k
 }
 
+pub fn valid(base: &str) -> bool {
+    base.strip_prefix("iroh:").is_some_and(|i| i.parse::<EndpointId>().is_ok())
+}
+
 pub fn base() -> String {
     format!("iroh:{}", identity().public())
 }

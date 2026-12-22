@@ -274,10 +274,14 @@ impl Agent {
                         }
                         i.pcs = pcs.clone();
                     }
-                    // The server now has a lasting address: remember it for next time.
-                    if let Some(b) = pcs.first().map(|p| p.base.clone()).filter(|b| b.starts_with("iroh:") && *b != c.link.base) {
+                    // The server now has a lasting address: remember it for next time. Only once, and only
+                    // when we reached it through the address we already trusted (not found on the Wi-Fi).
+                    if !c.link.base.starts_with("iroh:")
+                        && matches!(route, Route::Cloudflare)
+                        && let Some(b) = pcs.first().map(|p| p.base.clone()).filter(|b| crate::p2p::valid(b))
+                    {
                         let code = Link { base: b, key: c.link.key }.encode();
-                        if Link::decode(&code).is_ok() && std::mem::replace(&mut c.info.lock().code, code.clone()) != code {
+                        if std::mem::replace(&mut c.info.lock().code, code.clone()) != code {
                             self.save();
                         }
                     }
@@ -507,8 +511,10 @@ impl Agent {
             // Unless it was closed meanwhile (a temporary session must not come back).
             if self.conns.lock().iter().any(|x| Arc::ptr_eq(x, &c)) && !*c.stop.borrow() {
                 self.add(&new.unwrap(), &pc.name, c.want_drives, c.temp.load(Relaxed))?;
-                if let Some(n) = self.conns.lock().iter().find(|x| x.link.id() == c.link.id()) {
-                    *n.updating.lock() = c.updating.lock().clone();
+                let u = c.updating.lock().clone();
+                let n = self.conns.lock().iter().find(|x| x.link.id() == c.link.id()).cloned();
+                if let Some(n) = n.filter(|n| !Arc::ptr_eq(n, &c)) {
+                    *n.updating.lock() = u;
                 }
             }
         }
