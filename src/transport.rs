@@ -1,7 +1,7 @@
 //! End-to-end encrypted connection carrying many streams.
 //!
 //! wire (WebSocket through Cloudflare, or plain TCP on the LAN)
-//!   → Noise NNpsk0 (X25519 + ChaCha20-Poly1305, fresh keys per connection, the code's secret
+//!   → Noise NNpsk0 (X25519 + AES-256-GCM, fresh keys per connection, the code's secret
 //!     as pre-shared key: it never travels, and neither Cloudflare nor the Wi-Fi can read anything)
 //!   → yamux (every command, terminal or file request is a cheap stream: no new handshake).
 
@@ -23,7 +23,10 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::compat::{Compat, FuturesAsyncReadCompatExt};
 
-const PATTERN: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
+/// AES-256-GCM, done by the processor's own instructions where it has them.
+const AES: &str = "Noise_NNpsk0_25519_AESGCM_BLAKE2s";
+/// What PC-Link 0.4.0 and older speak: only used with them, so that they can still be reached and updated.
+const OLD: &str = "Noise_NNpsk0_25519_ChaChaPoly_BLAKE2s";
 const PROLOGUE: &[u8] = b"pclink/2";
 const DENY: &[u8] = b"DENY";
 const MAX_PLAIN: usize = 65535 - 16;
@@ -58,7 +61,10 @@ pub fn tcp_wire(s: TcpStream) -> Wire {
 
 pub fn io_wire<S: AsyncRead + AsyncWrite + Send + 'static>(s: S) -> Wire {
     let c = tokio_util::codec::LengthDelimitedCodec::builder().length_field_length(4).max_frame_length(1 << 20).new_codec();
-    Box::pin(tokio_util::codec::Framed::new(s, c).map(|r| r.map(BytesMut::freeze)))
+    // Several messages per system call instead of one.
+    let mut f = tokio_util::codec::Framed::with_capacity(s, c, 256 * 1024);
+    f.set_backpressure_boundary(256 * 1024);
+    Box::pin(f.map(|r| r.map(BytesMut::freeze)))
 }
 
 // ------------------------------------------------------------------ Noise
@@ -137,16 +143,44 @@ impl futures_util::io::AsyncWrite for NoiseStream {
 pub struct Hello {
     pub node: bool,
     pub name: String,
+    /// Speaks AES. Said (authenticated) in the old encryption too: a PC that also does then knows
+    /// that somebody in between pushed them to it, and refuses.
+    pub aes: bool,
 }
 
-pub async fn handshake_client(mut wire: Wire, key: &[u8; 32], hello: &Hello) -> Result<NoiseStream> {
-    let mut hs = snow::Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.psk(0, key)?.build_initiator()?;
+/// Connect with AES, or with the older encryption if the other PC does not know AES yet.
+/// `dial` is called again for that: a refused connection cannot be used twice.
+pub async fn secure<T, F: Future<Output = Result<(Wire, T)>>>(dial: impl Fn() -> F, key: &[u8; 32], hello: &Hello) -> Result<(NoiseStream, T)> {
+    let (w, t) = dial().await?;
+    let e = match handshake_client(w, key, hello, AES).await {
+        Ok(s) => return Ok((s, t)),
+        Err(e) => e,
+    };
+    if !e.is::<Denied>() {
+        return Err(e);
+    }
+    let (w, t) = dial().await?;
+    Ok((handshake_client(w, key, hello, OLD).await?, t))
+}
+
+#[derive(Debug)]
+struct Denied;
+impl std::fmt::Display for Denied {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("code refusé : il a été changé sur l'autre PC")
+    }
+}
+impl std::error::Error for Denied {}
+
+async fn handshake_client(mut wire: Wire, key: &[u8; 32], hello: &Hello, pattern: &str) -> Result<NoiseStream> {
+    let hello = &Hello { aes: true, ..hello.clone() };
+    let mut hs = snow::Builder::new(pattern.parse()?).prologue(PROLOGUE)?.psk(0, key)?.build_initiator()?;
     let mut buf = vec![0u8; 4096];
     let n = hs.write_message(&serde_json::to_vec(hello)?, &mut buf)?;
     wire.send(Bytes::copy_from_slice(&buf[..n])).await?;
     let m = tokio::time::timeout(Duration::from_secs(15), wire.next()).await.context("le PC ne répond pas")?.context("le PC a fermé la connexion")??;
     if m.as_ref() == DENY {
-        bail!("code refusé : il a été changé sur l'autre PC");
+        return Err(Denied.into());
     }
     hs.read_message(&m, &mut buf).map_err(|_| anyhow!("code refusé : chiffrement différent"))?;
     let mut t = hs.into_transport_mode()?;
@@ -162,21 +196,23 @@ pub async fn handshake_server(mut wire: Wire, keys: &[[u8; 32]]) -> Result<(Nois
     let mut buf = vec![0u8; 65535];
     let m = tokio::time::timeout(wait, wire.next()).await?.context("fermé")??;
     let mut found = None;
-    for (i, key) in keys.iter().enumerate() {
-        let mut hs = snow::Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.psk(0, key)?.build_responder()?;
+    for (pattern, i, key) in [AES, OLD].iter().flat_map(|p| keys.iter().enumerate().map(move |(i, k)| (*p, i, k))) {
+        let mut hs = snow::Builder::new(pattern.parse()?).prologue(PROLOGUE)?.psk(0, key)?.build_responder()?;
         if let Ok(n) = hs.read_message(&m, &mut buf) {
-            found = Some((hs, n, i));
+            let hello: Hello = serde_json::from_slice(&buf[..n])?;
+            if pattern == AES || !hello.aes {
+                found = Some((hs, hello, i));
+            }
             break;
         }
     }
-    let Some((mut hs, n, which)) = found else {
+    let Some((mut hs, hello, which)) = found else {
         let _ = wire.send(Bytes::from_static(DENY)).await;
         // Closing at once could overtake the answer: the other side hangs up first.
         let _ = tokio::time::timeout(Duration::from_secs(2), wire.next()).await;
         let _ = wire.close().await;
         bail!("code refusé");
     };
-    let hello: Hello = serde_json::from_slice(&buf[..n])?;
     let n = hs.write_message(&[], &mut buf)?;
     wire.send(Bytes::copy_from_slice(&buf[..n])).await?;
     let mut t = hs.into_transport_mode()?;
@@ -207,7 +243,10 @@ impl Mux {
         let (dead_tx, dead) = watch::channel(false);
         let (stop, mut stopped) = watch::channel(false);
         tokio::spawn(async move {
-            let mut conn = yamux::Connection::new(ns, yamux::Config::default(), if client { yamux::Mode::Client } else { yamux::Mode::Server });
+            let mut cfg = yamux::Config::default();
+            // One block of data per encrypted message (header included), instead of four small ones.
+            cfg.set_split_send_size(MAX_PLAIN - 12);
+            let mut conn = yamux::Connection::new(ns, cfg, if client { yamux::Mode::Client } else { yamux::Mode::Server });
             let mut want: Option<Opener> = None;
             let mut open = true;
             let drive = std::future::poll_fn(|cx| {
@@ -415,19 +454,19 @@ impl Route {
 pub async fn dial(link: &Link, hello: &Hello) -> Result<(NoiseStream, Route)> {
     let lan = async {
         let a = crate::lan::find(&link.id()).await?;
-        handshake_client(dial_tcp(a).await.ok()?, &link.key, hello).await.ok()
+        secure(|| async move { Ok((dial_tcp(a).await?, ())) }, &link.key, hello).await.ok().map(|x| x.0)
     };
-    let net = async {
-        let (w, r) = if let Some(a) = link.base.strip_prefix("tcp://") {
+    let reach = || async {
+        anyhow::Ok(if let Some(a) = link.base.strip_prefix("tcp://") {
             (dial_tcp(a.parse()?).await?, Route::Lan)
         } else if link.base.starts_with("iroh:") {
             let (io, c) = crate::p2p::dial(&link.base).await?;
             (io_wire(io), Route::P2p(c))
         } else {
             (dial_ws(&link.base).await?, Route::Cloudflare)
-        };
-        anyhow::Ok((handshake_client(w, &link.key, hello).await?, r))
+        })
     };
+    let net = secure(reach, &link.key, hello);
     tokio::pin!(lan, net);
     tokio::select! {
         biased;
@@ -447,10 +486,10 @@ mod tests {
     use super::*;
     use crate::common::random;
 
-    async fn pair(a: [u8; 32], b: [u8; 32]) -> (Result<NoiseStream>, Result<(NoiseStream, Hello, usize)>) {
+    async fn pair(a: [u8; 32], b: [u8; 32], pattern: &str) -> (Result<NoiseStream>, Result<(NoiseStream, Hello, usize)>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
-        let c = async { handshake_client(tcp_wire(TcpStream::connect(addr).await.unwrap()), &a, &Hello { node: false, name: "x".into() }).await };
+        let c = async { handshake_client(tcp_wire(TcpStream::connect(addr).await.unwrap()), &a, &Hello { name: "x".into(), ..Default::default() }, pattern).await };
         let s = async { handshake_server(tcp_wire(l.accept().await.unwrap().0), &[random(), b]).await };
         tokio::join!(c, s)
     }
@@ -458,7 +497,7 @@ mod tests {
     #[tokio::test]
     async fn encrypted_streams() {
         let k = random();
-        let (c, s) = pair(k, k).await;
+        let (c, s) = pair(k, k, AES).await;
         let (s, hello, which) = s.unwrap();
         assert_eq!((hello.name.as_str(), which), ("x", 1));
         let _srv = Mux::new(s, false, |mut st| {
@@ -488,8 +527,15 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pushed_to_the_old_encryption_is_refused() {
+        let k = random();
+        let (c, s) = pair(k, k, OLD).await;
+        assert!(c.err().unwrap().is::<Denied>() && s.is_err());
+    }
+
+    #[tokio::test]
     async fn wrong_code_is_refused() {
-        let (c, s) = pair(random(), random()).await;
+        let (c, s) = pair(random(), random(), AES).await;
         assert!(c.err().unwrap().to_string().contains("code refusé"));
         assert!(s.is_err());
     }

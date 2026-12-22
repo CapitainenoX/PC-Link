@@ -216,7 +216,7 @@ impl Agent {
         let mut wait = 1;
         let mut last = String::new();
         loop {
-            let hello = Hello { node: false, name: host_name() };
+            let hello = Hello { node: false, name: host_name(), ..Default::default() };
             let r = tokio::select! { r = dial(&c.link, &hello) => r, _ = stop.wait_for(|s| *s) => return };
             match r {
                 Ok((ns, route)) => {

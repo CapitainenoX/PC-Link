@@ -13,7 +13,7 @@ pub async fn stream(code: &str, pc: &str, mut h: Head) -> Result<BoxIo> {
     if code.is_empty() {
         return agent::open(pc, h).await;
     }
-    let (ns, _) = dial(&Link::decode(code)?, &Hello { node: false, name: host_name() }).await?;
+    let (ns, _) = dial(&Link::decode(code)?, &Hello { node: false, name: host_name(), ..Default::default() }).await?;
     h.to = pc.into();
     Ok(Box::new(Mux::new(ns, true, |_| {}).open(&h).await?))
 }

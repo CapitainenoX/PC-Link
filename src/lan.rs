@@ -122,7 +122,9 @@ pub async fn scan() -> Vec<Found> {
 
 // ------------------------------------------------------------------ pairing
 
-const PATTERN: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
+const AES: &str = "Noise_NN_25519_AESGCM_BLAKE2s";
+/// For PC-Link 0.4.0 and older.
+const OLD: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
 
 struct Chan {
     wire: Wire,
@@ -162,19 +164,28 @@ struct Answer {
     err: String,
 }
 
-/// Ask a PC for its code. `show` receives the number to compare; returns once the other side decides.
-pub async fn request_code(to: SocketAddr, show: impl FnOnce(String)) -> Result<String> {
+/// Encrypted channel to a PC (`Q` = AES, `P` = before 0.4.1).
+async fn channel(to: SocketAddr, aes: bool) -> Result<Chan> {
     let s = tokio::time::timeout(Duration::from_secs(5), TcpStream::connect(to)).await.context("PC injoignable (pare-feu ?)")??;
     let mut wire = tcp_wire(s);
-    wire.send(Bytes::from_static(b"P")).await?;
-    let mut hs = snow::Builder::new(PATTERN.parse()?).build_initiator()?;
+    wire.send(Bytes::from_static(if aes { b"Q" } else { b"P" })).await?;
+    let mut hs = snow::Builder::new(if aes { AES } else { OLD }.parse()?).build_initiator()?;
     let mut buf = vec![0u8; 2048];
-    let n = hs.write_message(&[], &mut buf)?;
+    // Part of what the displayed number is made from: nobody in between can hide that we know AES.
+    let n = hs.write_message(b"aes", &mut buf)?;
     wire.send(Bytes::copy_from_slice(&buf[..n])).await?;
     let m = recv(&mut wire, 10).await?;
     hs.read_message(&m, &mut buf)?;
     let hash = hs.get_handshake_hash().to_vec();
-    let mut c = Chan { wire, t: hs.into_transport_mode()?, hash };
+    Ok(Chan { wire, t: hs.into_transport_mode()?, hash })
+}
+
+/// Ask a PC for its code. `show` receives the number to compare; returns once the other side decides.
+pub async fn request_code(to: SocketAddr, show: impl FnOnce(String)) -> Result<String> {
+    let mut c = match channel(to, true).await {
+        Ok(c) => c,
+        Err(_) => channel(to, false).await?,
+    };
     let mine: [u8; 32] = common::random();
     let mut first = sha256(&[&mine]).to_vec();
     first.extend_from_slice(common::host_name().as_bytes());
@@ -190,11 +201,14 @@ pub async fn request_code(to: SocketAddr, show: impl FnOnce(String)) -> Result<S
 }
 
 /// Server side: `decide(name, number)` waits for the person in front of this PC.
-pub async fn give_code<F: Future<Output = Result<String>>>(mut wire: Wire, decide: impl FnOnce(String, String) -> F) -> Result<()> {
-    let mut hs = snow::Builder::new(PATTERN.parse()?).build_responder()?;
+pub async fn give_code<F: Future<Output = Result<String>>>(mut wire: Wire, aes: bool, decide: impl FnOnce(String, String) -> F) -> Result<()> {
+    let mut hs = snow::Builder::new(if aes { AES } else { OLD }.parse()?).build_responder()?;
     let mut buf = vec![0u8; 2048];
     let m = recv(&mut wire, 10).await?;
-    hs.read_message(&m, &mut buf)?;
+    let n = hs.read_message(&m, &mut buf)?;
+    if !aes && &buf[..n] == b"aes" {
+        bail!("demande falsifiée : chiffrement affaibli en route");
+    }
     let n = hs.write_message(&[], &mut buf)?;
     wire.send(Bytes::copy_from_slice(&buf[..n])).await?;
     let hash = hs.get_handshake_hash().to_vec();
@@ -230,8 +244,8 @@ mod tests {
         let tx2 = tx.clone();
         tokio::spawn(async move {
             let mut w = tcp_wire(l.accept().await.unwrap().0);
-            assert_eq!(recv(&mut w, 5).await.unwrap().as_ref(), b"P");
-            give_code(w, |_, n| async move {
+            assert_eq!(recv(&mut w, 5).await.unwrap().as_ref(), b"Q");
+            give_code(w, true, |_, n| async move {
                 tx2.send(n).unwrap();
                 Ok("pcl2_test".into())
             })

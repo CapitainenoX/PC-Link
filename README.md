@@ -148,7 +148,7 @@ reading the other codes. *Files* is the level for everybody else.
   relays, then talk directly whenever their networks allow it. Relays see addresses and encrypted bytes,
   nothing else. `--cloudflare` uses a Cloudflare tunnel instead (also the automatic fallback).
 - Every connection is encrypted between the two PCs with Noise (`NNpsk0`, X25519,
-  ChaCha20-Poly1305), with new keys each time. The secret in the code is never sent: Cloudflare and
+  AES-256-GCM), with new keys each time (ChaCha20-Poly1305 with a PC still on 0.4.0 or older). The secret in the code is never sent: Cloudflare and
   the Wi-Fi only carry unreadable bytes, and a recorded session cannot be decrypted later.
 - **The code is the key**: whoever has it gets everything the PC shares. *Changer le code* refuses
   the old one at once and cuts its connections.

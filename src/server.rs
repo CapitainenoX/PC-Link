@@ -1374,9 +1374,9 @@ pub async fn run(cfg: Config) -> Result<()> {
                 let mut w = tcp_wire(sock);
                 match tokio::time::timeout(Duration::from_secs(10), w.next()).await {
                     Ok(Some(Ok(b))) if b.as_ref() == b"T" => st.welcome(w, format!("réseau local {}", from.ip()), from.ip().is_loopback()).await,
-                    Ok(Some(Ok(b))) if b.as_ref() == b"P" => {
+                    Ok(Some(Ok(b))) if b.as_ref() == b"Q" || b.as_ref() == b"P" => {
                         let st2 = st.clone();
-                        if let Err(e) = crate::lan::give_code(w, |n, k| st2.pair(n, k)).await {
+                        if let Err(e) = crate::lan::give_code(w, b.as_ref() == b"Q", |n, k| st2.pair(n, k)).await {
                             log("WARN", format!("demande de code : {e:#}"));
                         }
                     }
@@ -1503,7 +1503,7 @@ async fn join_loop(st: Arc<Server>, link: Link) {
     let mut wait = 1;
     loop {
         st.state(None, "connexion au PC principal");
-        match dial(&link, &Hello { node: true, name: st.name.clone() }).await {
+        match dial(&link, &Hello { node: true, name: st.name.clone(), ..Default::default() }).await {
             Ok((ns, route)) => {
                 let door = st.main();
                 let m = st.spawn_mux(ns, true, false, door.clone());
@@ -1535,11 +1535,13 @@ fn lan_ip() -> Option<String> {
 pub async fn local(h: Head) -> Result<serde_json::Value> {
     let r: Running = load_json("server.json").context("aucun partage en cours sur ce PC")?;
     let link = Link { base: format!("tcp://127.0.0.1:{}", r.port), key: load_key() };
-    let s = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", r.port))).await.ok().and_then(|s| s.ok());
-    let s = s.context("aucun partage en cours sur ce PC")?;
-    let mut w = tcp_wire(s);
-    futures_util::SinkExt::send(&mut w, Bytes::from_static(b"T")).await?;
-    let ns = handshake_client(w, &link.key, &Hello { node: false, name: String::new() }).await?;
+    let reach = || async {
+        let s = tokio::time::timeout(Duration::from_secs(2), tokio::net::TcpStream::connect(("127.0.0.1", r.port))).await.ok().and_then(|s| s.ok());
+        let mut w = tcp_wire(s.context("aucun partage en cours sur ce PC")?);
+        futures_util::SinkExt::send(&mut w, Bytes::from_static(b"T")).await?;
+        Ok((w, ()))
+    };
+    let (ns, _) = secure(reach, &link.key, &Hello::default()).await?;
     let m = Mux::new(ns, true, |_| {});
     let r = ask(m.open(&h).await?).await;
     m.close();
