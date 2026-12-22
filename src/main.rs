@@ -62,7 +62,7 @@ PARTAGER CE PC
   pclink share [DOSSIER...]       partage le terminal et ces dossiers, puis affiche le code
       --files        fichiers seulement       --terminal     terminal seulement
       --lan          réseau local seulement   --join CODE    ajouter ce PC au groupe d'un autre
-  pclink code [--new]             afficher le code / le changer
+  pclink code [--new] [--file]    afficher le code / le changer / le mettre dans un TXT (Bureau)
   pclink stop                     arrêter le partage
 
 PC-LINK
@@ -265,6 +265,9 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
                 Ok(s.code)
             })?;
             println!("{c}");
+            if rest.iter().any(|a| a == "--file") {
+                eprintln!("{}", manage::write_code(&c)?);
+            }
             if tty && ui::copy(&c) {
                 eprintln!("(copié)");
             }

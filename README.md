@@ -15,6 +15,10 @@ You can close the window on both sides: sharing and connections keep running in 
 
 *Installer PC-Link sur ce PC* adds the Start menu entry and the `pclink` command everywhere.
 
+*Copier le code* fills the clipboard. *Mettre le code dans un fichier TXT* writes it to
+`Code PC-Link.txt` on the Desktop (also done by itself if copying fails); delete it once used, since
+the code opens that PC.
+
 ### Get a code over the Wi-Fi, without copying anything
 
 The shared PC and yours are on the same network: *PC du réseau* → pick the PC. Both screens show

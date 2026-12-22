@@ -149,13 +149,42 @@ impl Input {
     }
 }
 
+#[cfg(windows)]
 pub fn copy(s: &str) -> bool {
-    let (cmd, args): (&str, &[&str]) = if cfg!(windows) { ("clip.exe", &[]) } else if cfg!(target_os = "macos") { ("pbcopy", &[]) } else { ("xclip", &["-selection", "clipboard"]) };
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::System::{DataExchange::*, Memory::*};
+    let w: Vec<u16> = s.replace("\r\n", "\n").replace('\n', "\r\n").encode_utf16().chain([0]).collect();
+    // Another program may hold the clipboard for an instant: try for half a second.
+    for _ in 0..20 {
+        unsafe {
+            if OpenClipboard(std::ptr::null_mut()) != 0 {
+                EmptyClipboard();
+                let h = GlobalAlloc(GMEM_MOVEABLE, w.len() * 2);
+                let p = if h.is_null() { std::ptr::null_mut() } else { GlobalLock(h) as *mut u16 };
+                let mut ok = false;
+                if !p.is_null() {
+                    std::ptr::copy_nonoverlapping(w.as_ptr(), p, w.len());
+                    GlobalUnlock(h);
+                    ok = !SetClipboardData(13, h).is_null(); // CF_UNICODETEXT; Windows owns `h` from here
+                }
+                if !ok && !h.is_null() {
+                    GlobalFree(h);
+                }
+                CloseClipboard();
+                return ok;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    false
+}
+#[cfg(not(windows))]
+pub fn copy(s: &str) -> bool {
+    let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") { ("pbcopy", &[]) } else { ("xclip", &["-selection", "clipboard"]) };
     let mut c = std::process::Command::new(cmd);
     c.args(args).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let data: Vec<u8> = if cfg!(windows) && !s.is_ascii() { [0xFF, 0xFE].into_iter().chain(s.encode_utf16().flat_map(|c| c.to_le_bytes())).collect() } else { s.as_bytes().to_vec() };
     c.spawn().and_then(|mut p| {
-        std::io::Write::write_all(&mut p.stdin.take().unwrap(), &data)?;
+        std::io::Write::write_all(&mut p.stdin.take().unwrap(), s.as_bytes())?;
         p.wait()
     })
     .is_ok_and(|s| s.success())
@@ -218,5 +247,17 @@ impl Drop for Tui {
     fn drop(&mut self) {
         let _ = crossterm::execute!(std::io::stdout(), crossterm::event::DisableMouseCapture);
         screen::Screen::close();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    /// Uses the real clipboard and puts the previous text back.
+    #[test]
+    fn clipboard_roundtrip() {
+        let before = super::paste();
+        assert!(super::copy("pcl2_é漢\nx"));
+        assert_eq!(super::paste().as_deref(), Some("pcl2_é漢\r\nx"));
+        super::copy(&before.unwrap_or_default());
     }
 }

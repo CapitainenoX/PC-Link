@@ -84,6 +84,27 @@ pub async fn up() -> Result<()> {
     Ok(())
 }
 
+/// Where "code in a text file" goes: the real Desktop, even when it was moved (OneDrive).
+pub fn code_file() -> PathBuf {
+    if let Some(d) = std::env::var_os("PCLINK_DESKTOP") {
+        return PathBuf::from(d).join("Code PC-Link.txt");
+    }
+    #[cfg(windows)]
+    if let Some(d) = reg::get(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Desktop").map(PathBuf::from).filter(|d| d.is_dir()) {
+        return d.join("Code PC-Link.txt");
+    }
+    let home = PathBuf::from(std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default());
+    let d = home.join("Desktop");
+    if d.is_dir() { d } else { home }.join("Code PC-Link.txt")
+}
+
+/// The code alone, so that "select all, copy" is enough.
+pub fn write_code(code: &str) -> Result<String> {
+    let p = code_file();
+    std::fs::write(&p, code).with_context(|| format!("{}", p.display()))?;
+    Ok(format!("Code écrit dans « Code PC-Link.txt » ({})", p.parent().unwrap_or(&p).display()))
+}
+
 // ------------------------------------------------------------------ installation
 
 /// `%LOCALAPPDATA%\Programs\PC-Link` — per user, no admin rights.

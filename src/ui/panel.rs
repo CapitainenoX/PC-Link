@@ -20,6 +20,7 @@ enum Do {
     Terminal(String),
     // sharing
     CopyCode,
+    FileCode,
     ShowCode,
     NewCode,
     ToggleTerm,
@@ -252,6 +253,7 @@ impl App {
                 if let Some(s) = &self.s.server {
                     if !s.code.is_empty() {
                         v.push(it("Copier le code", "", Do::CopyCode));
+                        v.push(it("Mettre le code dans un fichier TXT", "sur le Bureau ; supprime-le ensuite, il ouvre ce PC", Do::FileCode));
                         v.push(it(if self.show { "Cacher le code" } else { "Afficher le code" }, "", Do::ShowCode));
                         v.push(it("Changer le code", "l'ancien est refusé, même pour les PC du groupe", Do::NewCode));
                     }
@@ -334,8 +336,9 @@ impl App {
             Do::Terminal(p) => self.go = Some(p),
             Do::CopyCode => {
                 let c = self.s.server.as_ref().map(|s| s.code.clone()).unwrap_or_default();
-                if copy(&c) { self.say("Code copié. Colle-le sur l'autre PC : « Me connecter avec un code »", true) } else { self.say("Copie impossible : affiche-le puis recopie-le", false) }
+                if copy(&c) { self.say("Code copié. Colle-le sur l'autre PC : « Me connecter avec un code »", true) } else { self.file_code("Copie impossible. ") }
             }
+            Do::FileCode => self.file_code(""),
             Do::CopyText(t) => {
                 let ok = copy(&t);
                 self.pop = None;
@@ -345,6 +348,9 @@ impl App {
             Do::NewCode => self.job("changement du code", async {
                 let v = server::local(Head { op: "rotate".into(), ..Default::default() }).await?;
                 let c = v["code"].as_str().unwrap_or("").to_string();
+                if manage::code_file().exists() {
+                    let _ = manage::write_code(&c); // never leave a dead code on the Desktop
+                }
                 Ok(if copy(&c) { "Nouveau code actif et copié. L'ancien ne marche plus" } else { "Nouveau code actif. L'ancien ne marche plus" }.into())
             }),
             Do::ToggleTerm => self.cfg.terminal = !self.cfg.terminal,
@@ -462,6 +468,14 @@ impl App {
             }
         }
         false
+    }
+
+    fn file_code(&mut self, before: &str) {
+        let c = self.s.server.as_ref().map(|s| s.code.clone()).unwrap_or_default();
+        match manage::write_code(&c) {
+            Ok(m) => self.say(format!("{before}{m}"), true),
+            Err(e) => self.say(format!("{e:#}"), false),
+        }
     }
 
     fn submit(&mut self, act: Do, v: String) {
