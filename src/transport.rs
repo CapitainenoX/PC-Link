@@ -235,7 +235,13 @@ impl Mux {
                     }
                 }
             });
-            tokio::select! { _ = drive => {}, _ = stopped.changed() => {} }
+            let halted = async {
+                // Losing the handle is not a request to stop: its streams may still be in use.
+                if stopped.wait_for(|s| *s).await.is_err() {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! { _ = drive => {}, _ = halted => {} }
             let _ = tokio::time::timeout(Duration::from_secs(1), std::future::poll_fn(|cx| conn.poll_close(cx))).await;
             let _ = dead_tx.send(true);
         });

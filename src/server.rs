@@ -1041,6 +1041,10 @@ if($LASTEXITCODE){exit $LASTEXITCODE};if($Error.Count){exit 1};exit 0
 
 fn warm_ps() -> Result<Child> {
     let mut c = Command::new(powershell());
+    if powershell() == "powershell.exe" {
+        // PowerShell 2.0 (Windows 7) otherwise swallows its whole input before running anything.
+        c.args(["-InputFormat", "None"]);
+    }
     c.args(["-NoLogo", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &WARM.trim().replace('\n', ";").replace('\r', "")]);
     Ok(piped(&mut c).spawn()?)
 }
@@ -1152,6 +1156,13 @@ pub async fn run(cfg: Config) -> Result<()> {
                             });
                         }
                     });
+                    // An address opened by an earlier version still leads here: codes already given keep working.
+                    if let Some(p) = crate::tunnel::kept_port() {
+                        if let Ok(ws) = tokio::net::TcpListener::bind(("127.0.0.1", p)).await {
+                            log("INFO", "l'ancienne adresse Cloudflare reste valable");
+                            serve_ws(&st, ws);
+                        }
+                    }
                     let s5 = st.clone();
                     tokio::spawn(async move {
                         while !crate::p2p::online(&ep, 20).await {
@@ -1202,12 +1213,18 @@ async fn cloudflare(st: &Arc<Server>) -> Result<tokio::task::JoinHandle<()>> {
         Some(l) => l,
         None => tokio::net::TcpListener::bind("127.0.0.1:0").await?,
     };
-    let wport = ws.local_addr()?.port();
-    let s4 = st.clone();
+    let port = ws.local_addr()?.port();
+    serve_ws(st, ws);
+    let st = st.clone();
+    Ok(tokio::spawn(crate::tunnel::run(port, move |b, m| st.state(b, m))))
+}
+
+fn serve_ws(st: &Arc<Server>, ws: tokio::net::TcpListener) {
+    let st = st.clone();
     tokio::spawn(async move {
         loop {
             let Ok((sock, _)) = ws.accept().await else { continue };
-            let st = s4.clone();
+            let st = st.clone();
             tokio::spawn(async move {
                 let _ = sock.set_nodelay(true);
                 if let Ok(Ok(w)) = tokio::time::timeout(Duration::from_secs(10), tokio_tungstenite::accept_async(sock)).await {
@@ -1216,8 +1233,6 @@ async fn cloudflare(st: &Arc<Server>) -> Result<tokio::task::JoinHandle<()>> {
             });
         }
     });
-    let s5 = st.clone();
-    Ok(tokio::spawn(crate::tunnel::run(wport, move |b, m| s5.state(b, m))))
 }
 
 /// Member of a group: stay connected to the main PC, which serves everything under its own code.

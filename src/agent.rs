@@ -272,7 +272,9 @@ impl Agent {
                         c.mux.send_replace(Some(m.clone()));
                         log("OK", c.line());
                         self.save();
-                        self.forget_old_code(c);
+                        if !c.temp.load(Relaxed) {
+                            self.forget_old_code(c);
+                        }
                     }
                     if c.want_drives {
                         let missing = pcs.iter().any(|p| p.shares.iter().any(|s| !c.drives.lock().contains_key(&(p.name.clone(), s.name.clone()))));
@@ -445,34 +447,42 @@ impl Agent {
         if !pc.terminal {
             bail!("{} a une ancienne version et ne partage pas son terminal : mets-le à jour sur place cette fois-ci", pc.name);
         }
-        let script = r#"$h=$env:PCLINK_HOME;if(!$h){$h="$env:USERPROFILE\.pclink"}
-$j=[IO.File]::ReadAllText("$h\server.json")
-$id=[regex]::Match($j,'"pid":\s*(\d+)').Groups[1].Value
-$p=(Get-Process -Id $id).Path
-& $p update
-if($LASTEXITCODE){exit $LASTEXITCODE}
-& $p next-code
-& $p restart-soon"#;
-        let mut s = m.open(&Head { to: pc.name.clone(), op: "exec".into(), cmd: script.into(), ..Default::default() }).await?;
-        let mut out = String::new();
-        let _code = loop {
-            match tokio::time::timeout(Duration::from_secs(700), read_frame(&mut s)).await?? {
-                (T_OUT | T_ERR, d) => out += &String::from_utf8_lossy(&d),
-                (T_EXIT, d) => break i32::from_le_bytes(d.try_into().unwrap_or_default()),
-                (T_FAIL, d) => bail!("{}", String::from_utf8_lossy(&d)),
-                _ => {}
+        // Through CMD, which behaves the same on every Windows (PowerShell 2.0 did not with those versions).
+        let run = async |cmd: String| -> Result<(i32, String)> {
+            let mut s = m.open(&Head { to: pc.name.clone(), op: "exec".into(), shell: "cmd".into(), cmd, ..Default::default() }).await?;
+            let mut out = String::new();
+            loop {
+                match tokio::time::timeout(Duration::from_secs(700), read_frame(&mut s)).await?? {
+                    (T_OUT | T_ERR, d) => out += &String::from_utf8_lossy(&d),
+                    (T_EXIT, d) => return Ok((i32::from_le_bytes(d.try_into().unwrap_or_default()), out.replace('\u{feff}', "").trim().to_string())),
+                    (T_FAIL, d) => bail!("{}", String::from_utf8_lossy(&d)),
+                    _ => {}
+                }
             }
         };
-        let new = out.split_whitespace().find(|w| w.starts_with("pcl2_")).map(str::to_string);
-        // The new code is the proof: old versions report an error for harmless warnings.
-        log(if new.is_some() { "OK" } else { "WARN" }, format!("mise à jour de {} : {}", pc.name, out.replace(new.as_deref().unwrap_or("\0"), "(code)").trim()));
-        if new.is_none() {
-            bail!("mise à jour de {} impossible : {}", pc.name, out.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("sans réponse").trim());
+        let find = "powershell -NoProfile -NonInteractive -Command \"$h=$env:PCLINK_HOME;if(!$h){$h=$env:USERPROFILE+'\\.pclink'};$j=[IO.File]::ReadAllText($h+'\\server.json');(Get-Process -Id ([regex]::Match($j,'\\d+').Value)).Path\" < nul";
+        let (_, exe) = run(find.into()).await?;
+        if !exe.to_lowercase().ends_with(".exe") || exe.contains(['"', '\n', '%', '&']) {
+            bail!("programme introuvable sur {} : {exe}", pc.name);
         }
+        let (code, said) = run(format!("\"{exe}\" update")).await?;
+        log(if code == 0 { "OK" } else { "WARN" }, format!("mise à jour de {} : {said}", pc.name));
+        if code != 0 {
+            bail!("mise à jour de {} impossible : {said}", pc.name);
+        }
+        let (_, out) = run(format!("\"{exe}\" next-code")).await?;
+        let new = out.split_whitespace().find(|w| w.starts_with("pcl2_")).map(str::to_string);
+        if new.is_none() {
+            bail!("{} est à jour sur son disque, mais ne répond pas comme prévu : rien n'a été redémarré", pc.name);
+        }
+        run(format!("\"{exe}\" restart-soon")).await?;
         // Same secret, but reached another way from now on.
         let new = new.filter(|n| n != "pcl2_inchange");
         if new.is_some() && pc.name.eq_ignore_ascii_case(&c.info.lock().name.clone()) {
-            self.add(&new.unwrap(), &pc.name, c.want_drives, c.temp.load(Relaxed))?;
+            // Unless it was closed meanwhile (a temporary session must not come back).
+            if self.conns.lock().iter().any(|x| Arc::ptr_eq(x, &c)) && !*c.stop.borrow() {
+                self.add(&new.unwrap(), &pc.name, c.want_drives, c.temp.load(Relaxed))?;
+            }
         }
         Ok(format!("{} est mis à jour : il revient dans quelques secondes", pc.name))
     }

@@ -30,14 +30,14 @@ pub fn spawn_background(args: &[&str]) -> Result<()> {
 pub async fn start_server(mut cfg: Config) -> Result<Status> {
     server::Server::new(cfg.clone())?; // refuses bad folders before stopping anything
     halt("restart").await;
-    if cfg.route != "cloudflare" {
+    if !matches!(cfg.route.as_str(), "cloudflare" | "internet") {
         crate::tunnel::stop();
     }
     cfg.active = true;
     cfg.save();
     spawn_background(&["serve"])?;
-    for _ in 0..200 {
-        tokio::time::sleep(Duration::from_millis(30)).await;
+    for _ in 0..1500 {
+        tokio::time::sleep(Duration::from_millis(30)).await; // an old PC may need a while
         if let Some(s) = server::status().await {
             return Ok(s);
         }
@@ -58,7 +58,7 @@ async fn halt(why: &str) -> bool {
         let _ = std::fs::remove_file(state_dir().join("server.json"));
         return false;
     }
-    for _ in 0..100 {
+    for _ in 0..500 {
         if load_json::<Running>("server.json").is_none_or(|n| n.pid != r.pid) {
             break;
         }
@@ -94,7 +94,20 @@ pub fn next_code() -> Result<String> {
 pub async fn restart() -> Result<()> {
     tokio::time::sleep(Duration::from_millis(1500)).await;
     let c = Config::load().context("aucun partage sur ce PC")?;
-    start_server(c).await?;
+    if let Err(e) = start_server(c).await {
+        // This may be the only way into that PC: put the previous version back and start it.
+        log("serveur", "WARN", &format!("la nouvelle version ne démarre pas ({e:#}), retour à la précédente"));
+        let me = std::env::current_exe()?;
+        let old = std::fs::read_dir(me.parent().context("dossier")?)?.flatten().map(|f| f.path()).filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("pclink.old"))).max();
+        if let Some(old) = old {
+            let tmp = state_dir().join("previous.exe");
+            std::fs::copy(&old, &tmp)?;
+            replace_exe(&tmp, &me)?;
+            let _ = std::fs::remove_file(&tmp);
+            spawn_background(&["serve"])?;
+        }
+        return Err(e);
+    }
     refresh_agent().await;
     Ok(())
 }
