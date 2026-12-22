@@ -55,6 +55,7 @@ FICHIERS
 VÉRIFIER
   Après une modification, lance le programme ou ses tests avec `pclink` et lis le code de retour.
   pclink status --json          état des connexions
+  pclink info NOM --json        matériel et ressources d'un PC (sans NOM : celui-ci)
   pclink logs 50                ce qui s'est passé, avec durées et codes de retour
 
 RÈGLES

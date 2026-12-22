@@ -9,6 +9,7 @@ mod ai;
 mod cli;
 mod common;
 mod console;
+mod info;
 mod lan;
 mod manage;
 mod mount;
@@ -60,6 +61,7 @@ SE CONNECTER
   pclink connect CODE [CODE...]   connecte et monte les disques (reste actif en arrière-plan)
   pclink temp CODE                session temporaire : déconnecté à la fermeture de la fenêtre
   pclink disconnect [PC]          pclink status [--json]
+  pclink info [PC] [--json]       matériel, processeur, mémoire, disques, programmes
   pclink find                     PC du réseau local ; pclink find NOM = récupérer son code
 
 PARTAGER CE PC
@@ -273,6 +275,7 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             })?;
             println!("déconnecté");
         }
+        "info" => return rt.block_on(info(&Opts::parse(rest, &VALUED, false)?)),
         "status" => rt.block_on(status(rest.iter().any(|a| a == "--json")))?,
         "find" => return rt.block_on(find(rest.first().map(|s| s.as_str()))),
         "share" => return rt.block_on(share(&Opts::parse(rest, &VALUED, false)?)),
@@ -460,6 +463,24 @@ async fn access(o: &Opts) -> Result<i32> {
             println!("supprimé, connexions coupées");
         }
         _ => bail!("pclink access [list | add | code | pause | resume | remove] (voir pclink help)"),
+    }
+    Ok(0)
+}
+
+/// What a PC is made of and how busy it is: this one, or one we are connected to.
+async fn info(o: &Opts) -> Result<i32> {
+    let pc = if o.has("pc") { o.get("pc") } else { o.rest.first().cloned().unwrap_or_default() };
+    let i = if pc.is_empty() {
+        tokio::task::spawn_blocking(|| info::Meter::default().read(&host_name(), true)).await?
+    } else {
+        serde_json::from_value(transport::ask(agent::open(&pc, Head { op: "info".into(), ..Default::default() }).await?).await?)?
+    };
+    if o.has("json") {
+        println!("{}", serde_json::to_string_pretty(&i)?);
+        return Ok(0);
+    }
+    for (k, v) in ui::panel::info_rows(&i) {
+        println!("{k:<14}{v}");
     }
     Ok(0)
 }

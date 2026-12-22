@@ -180,7 +180,8 @@ pub struct Server {
     panel_seen: Mutex<Option<Instant>>,
     next: AtomicU64,
     started: u64,
-    load: Mutex<Load>,
+    load: Mutex<crate::info::Load>,
+    meter: Mutex<crate::info::Meter>,
     warm: tokio::sync::Mutex<VecDeque<(Instant, Child)>>,
     stop: watch::Sender<bool>,
     /// Stopping only to start again: the public address must survive.
@@ -227,43 +228,6 @@ pub fn load_key() -> [u8; 32] {
     let k = random();
     let _ = write_private(&p, hex(&k));
     k
-}
-
-/// CPU and memory use. Plain system calls: performance counters take seconds to open.
-#[derive(Default)]
-struct Load {
-    last: (u64, u64),
-    cpu: f32,
-    #[cfg(not(windows))]
-    sys: sysinfo::System,
-}
-impl Load {
-    #[cfg(windows)]
-    fn read(&mut self) -> (f32, u64, u64) {
-        use windows_sys::Win32::{Foundation::FILETIME, System::SystemInformation::*, System::Threading::GetSystemTimes};
-        unsafe {
-            let (mut i, mut k, mut u): (FILETIME, FILETIME, FILETIME) = std::mem::zeroed();
-            GetSystemTimes(&mut i, &mut k, &mut u);
-            let n = |t: FILETIME| (t.dwHighDateTime as u64) << 32 | t.dwLowDateTime as u64;
-            let (idle, all) = (n(i), n(k) + n(u)); // kernel time includes idle time
-            let (di, da) = (idle - self.last.0.min(idle), all - self.last.1.min(all));
-            if da > 1_000_000 {
-                self.cpu = 100.0 * (1.0 - di as f32 / da as f32);
-                self.last = (idle, all);
-            }
-            let mut m: MEMORYSTATUSEX = std::mem::zeroed();
-            m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-            GlobalMemoryStatusEx(&mut m);
-            (self.cpu, m.ullTotalPhys - m.ullAvailPhys, m.ullTotalPhys)
-        }
-    }
-    #[cfg(not(windows))]
-    fn read(&mut self) -> (f32, u64, u64) {
-        self.sys.refresh_memory();
-        self.sys.refresh_cpu_usage();
-        self.cpu = self.sys.global_cpu_usage();
-        (self.cpu, self.sys.used_memory(), self.sys.total_memory())
-    }
 }
 
 /// `rel` inside `root`, or an error. "x/D:evil" and "..\\x" must not get out: on Windows, pushing a
@@ -433,6 +397,7 @@ impl Server {
             next: AtomicU64::new(1),
             started: now(),
             load: Default::default(),
+            meter: Default::default(),
             warm: Default::default(),
             stop: watch::channel(false).0,
             restarting: Default::default(),
@@ -777,6 +742,12 @@ impl Server {
             "pc" => {
                 let st = self.clone();
                 serde_json::to_value(tokio::task::spawn_blocking(move || st.pc(&door)).await?)?
+            }
+            "info" => {
+                let st = self.clone();
+                // Files only: the state of the PC, not what its owner runs nor its other disks.
+                let all = local || door.a.terminal || door.a.admin;
+                serde_json::to_value(tokio::task::spawn_blocking(move || st.meter.lock().read(&st.name, all)).await?)?
             }
             "pcs" => {
                 let st = self.clone();

@@ -4,6 +4,7 @@
 use super::*;
 use crate::agent::{self, LinkInfo, Req};
 use crate::common::*;
+use crate::info::{Info, Meter};
 use crate::server::{self, Access, Config, Status};
 use crate::{ai, lan, manage, mount, update};
 use anyhow::Result;
@@ -13,7 +14,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
-const PAGES: [&str; 7] = ["Accueil", "Partager ce PC", "Mes PC", "PC du réseau", "Journal", "Réglages", "Accès"];
+const PAGES: [&str; 8] = ["Accueil", "Partager ce PC", "Mes PC", "PC du réseau", "Journal", "Réglages", "Accès", "Infos"];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Do {
@@ -78,6 +79,8 @@ enum Do {
     AskDelete(Box<Access>),
     AskMode,
     SetMode(Mode),
+    /// Show the state of a PC (empty = this one).
+    Look(String),
     Decide(u64, bool),
     Close,
 }
@@ -100,8 +103,8 @@ impl Mode {
     fn pages(self) -> &'static [usize] {
         match self {
             Mode::Simple => &[0, 1, 2, 5],
-            Mode::Medium => &[0, 1, 2, 3, 6, 5],
-            Mode::Advanced => &[0, 1, 2, 3, 4, 5, 6],
+            Mode::Medium => &[0, 1, 2, 7, 3, 6, 5],
+            Mode::Advanced => &[0, 1, 2, 7, 3, 4, 5, 6],
         }
     }
     fn load() -> Mode {
@@ -156,6 +159,7 @@ enum Msg {
     Update(Option<update::Release>, bool),
     Held(crate::transport::BoxIo),
     /// Done, with a code to copy when there is one.
+    Info(String, Result<Info, String>),
     Access(Result<(String, Option<String>), String>),
 }
 
@@ -194,6 +198,11 @@ struct App {
     /// Last configuration seen, to follow changes made elsewhere without losing edits made here.
     seen_cfg: Option<Config>,
     mode: Mode,
+    /// PC whose state is shown (empty = this one), and whether the page is open: nothing is measured otherwise.
+    look: std::sync::Arc<parking_lot::Mutex<(bool, String)>>,
+    looked: Option<(String, Result<Info, String>)>,
+    /// Latest published version.
+    latest: Option<String>,
 }
 
 fn onoff(b: bool) -> &'static str {
@@ -220,6 +229,9 @@ impl App {
             again: None,
             seen_cfg: None,
             mode: Mode::load(),
+            look: Default::default(),
+            looked: None,
+            latest: update::latest(),
             sel: 0,
             cfg: Config { accesses: vec![], ..Config::load().unwrap_or_default() },
             show: false,
@@ -418,10 +430,47 @@ impl App {
             3 => vec![row("À quoi ça sert", "voir les PC de ton Wi-Fi qui ont PC-Link ouvert, et récupérer leur code sans rien recopier.".into())],
             5 => {
                 let i = if self.s.installed { format!("■ installé dans {}", manage::install_dir().display()) } else { "□ pas installé : tu l'utilises depuis son fichier".into() };
-                vec![row("Version", format!("PC-Link {VERSION}")), row("Installation", i), row("Démarrage auto", format!("{} {}", dot(self.s.auto), if self.s.auto { "activé" } else { "désactivé" }))]
+                let state = match (&self.latest, &self.update) {
+                    _ if update::DONE.load(std::sync::atomic::Ordering::Relaxed) => "nouvelle version installée : ferme et rouvre PC-Link".into(),
+                    (_, Some(u)) => format!("la {} est disponible", u.version),
+                    (Some(_), None) => "à jour".into(),
+                    _ => "dernière version inconnue (pas d'accès à GitHub)".into(),
+                };
+                vec![row("Version", format!("PC-Link {VERSION}, {state}")), row("Installation", i), row("Démarrage auto", format!("{} {}", dot(self.s.auto), if self.s.auto { "activé" } else { "désactivé" }))]
+            }
+            7 => {
+                let pc = self.look.lock().1.clone();
+                let known = self.online().find(|(_, p)| p.name == pc);
+                let mut v = match &self.looked {
+                    Some((_, Ok(i))) => info_rows(i),
+                    // A PC-Link before 0.4.3: show what it does tell.
+                    Some((_, Err(e))) => match known {
+                        Some((_, p)) if e.contains("inconnue") => {
+                            let mut v = info_rows(&Info { name: p.name.clone(), os: p.os.clone(), version: p.version.clone(), cpu: p.cpu, mem_used: p.mem_used, mem_total: p.mem_total, ..Default::default() });
+                            v.push(row("Le reste", "disques, réseau, programmes : après la mise à jour de PC-Link sur ce PC".into()));
+                            v
+                        }
+                        _ => vec![row("PC", pc.clone()), row("État", e.clone())],
+                    },
+                    None => vec![row("PC", if pc.is_empty() { host_name() } else { pc.clone() }), row("État", "mesure en cours…".into())],
+                };
+                if let Some((l, _)) = known {
+                    v.insert(1.min(v.len()), row("Liaison", format!("{}, {} ms", l.route, l.ms)));
+                }
+                v
             }
             _ => vec![],
         }
+    }
+
+    fn online(&self) -> impl Iterator<Item = (&LinkInfo, &Pc)> {
+        self.s.agent.links.iter().filter(|l| l.online).flat_map(|l| l.pcs.iter().map(move |p| (l, p)))
+    }
+
+    /// PCs that run an older PC-Link than the published one, and that this code may update.
+    fn updates(&self) -> Vec<Item> {
+        let to = self.latest.clone().unwrap_or(VERSION.into());
+        self.online().filter(|(l, p)| l.updating.is_empty() && (p.terminal || p.admin) && update::behind(&p.version, self.latest.as_deref())).map(|(_, p)| it(format!("Mettre à jour PC-Link sur {}", p.name), format!("{} -> {to}", p.version), Do::AskUpdate(p.name.clone()))).collect()
     }
 
     fn items(&self) -> Vec<Item> {
@@ -429,8 +478,9 @@ impl App {
         match self.page {
             0 => {
                 if let Some(u) = &self.update {
-                    v.push(it(format!("Mettre à jour vers {}", u.version), "télécharge, vérifie et installe", Do::Update));
+                    v.push(it("Mettre à jour PC-Link sur ce PC", format!("{VERSION} -> {}", u.version), Do::Update));
                 }
+                v.extend(self.updates());
                 if self.s.agent.links.iter().any(|l| l.online && l.pcs.iter().any(|p| p.terminal)) {
                     v.push(it("Ouvrir le terminal", "sur le PC connecté", Do::Terminal(String::new())));
                 }
@@ -526,10 +576,12 @@ impl App {
                 v.push(it("Affichage", format!("mode {} : simple, moyen ou avancé", self.mode.name()), Do::AskMode));
                 v.push(it("Copier le prompt pour une IA", "lui explique PC-Link et tes PC : colle-le dans la conversation", Do::Prompt));
                 v.push(it(format!("{} Claude Code en mode auto", onoff(self.s.claude)), if self.s.claude { "réglé : Entrée pour mettre à jour ou retirer" } else { "le régler pour qu'il puisse travailler sur tes PC" }, Do::Claude));
-                v.push(match &self.update {
-                    Some(u) => it(format!("Mettre à jour vers {}", u.version), "", Do::Update),
-                    None => it("Chercher une mise à jour", "", Do::CheckUpdate),
-                });
+                match (&self.update, &self.latest) {
+                    (Some(u), _) => v.push(it("Mettre à jour PC-Link sur ce PC", format!("{VERSION} -> {}", u.version), Do::Update)),
+                    // Checked every hour by itself: a button only when that did not work.
+                    (None, None) => v.push(it("Chercher une mise à jour", "", Do::CheckUpdate)),
+                    _ => {}
+                }
             }
             6 => {
                 if let Some(s) = self.view() {
@@ -547,6 +599,14 @@ impl App {
                 for p in self.s.agent.links.iter().filter(|l| l.online).flat_map(|l| &l.pcs).filter(|p| p.admin && Some(&p.name) != self.target().as_ref()) {
                     v.push(it(format!("> Gérer {}", p.name), "ses accès et son code principal", Do::Manage(Some(p.name.clone()))));
                 }
+            }
+            7 => {
+                let on = self.look.lock().1.clone();
+                v.push(it(format!("{} {}", dot(on.is_empty()), host_name()), "ce PC", Do::Look(String::new())));
+                for (_, p) in self.online() {
+                    v.push(it(format!("{} {}", dot(on == p.name), p.name), format!("processeur {:.0} %, mémoire {:.0} %", p.cpu, 100.0 * p.mem_used as f64 / p.mem_total.max(1) as f64), Do::Look(p.name.clone())));
+                }
+                v.extend(self.updates());
             }
             _ => {}
         }
@@ -691,6 +751,16 @@ impl App {
                     .await;
                     let _ = tx.send(Msg::Code(name, r.map_err(|e| format!("{e:#}"))));
                 });
+            }
+            Do::Look(pc) => {
+                self.pop = None;
+                if self.look.lock().1 != pc {
+                    self.looked = None;
+                }
+                self.look.lock().1 = pc;
+                let sel = if self.page == 7 { self.sel } else { 0 };
+                self.goto(7);
+                self.sel = sel;
             }
             Do::AskMode => {
                 let row = |m: Mode, d: &str| it(format!("{} Mode {}", if m == self.mode { "[x]" } else { "[ ]" }, m.name()), d, Do::SetMode(m));
@@ -982,9 +1052,9 @@ impl App {
                 items.push(it(format!("Gérer PC-Link sur {}", p.name), "accès, dossiers, droits", Do::Manage(Some(p.name.clone()))));
             }
             for p in l.pcs.iter().filter(|_| l.online) {
-                let old = self.update.as_ref().is_some_and(|u| update::newer(&u.version, &p.version)) || update::newer(VERSION, &p.version);
-                items.push(it(format!("Mettre à jour PC-Link sur {}", p.name), format!("version {}{}", p.version, if old { ", ancienne" } else { "" }), Do::AskUpdate(p.name.clone())));
+                items.push(it(if l.pcs.len() > 1 { format!("Infos et ressources de {}", p.name) } else { "Infos et ressources".into() }, "", Do::Look(p.name.clone())));
             }
+            items.extend(self.updates().into_iter().filter(|i| l.pcs.iter().any(|p| i.act == Do::AskUpdate(p.name.clone()))));
             if l.temp {
                 items.push(it("Garder ce PC", "ne plus le déconnecter à la fermeture", Do::Keep(l.code.clone())));
             }
@@ -1013,6 +1083,7 @@ impl App {
         self.page = p;
         self.sel = 0;
         self.scroll = 0;
+        self.look.lock().0 = p == 7;
         if p == 3 {
             self.scan();
         }
@@ -1072,6 +1143,13 @@ impl App {
                 }
             }
             Msg::Held(h) => self.held.push(h),
+            Msg::Info(pc, r) => {
+                if self.look.lock().1 != pc {
+                    return false;
+                }
+                self.looked = Some((pc, r));
+                return self.page == 7;
+            }
             Msg::Access(r) => {
                 self.busy = None;
                 match r {
@@ -1117,6 +1195,7 @@ impl App {
                     }
                 }
                 self.update = r;
+                self.latest = update::latest();
             }
         }
         true
@@ -1178,7 +1257,7 @@ impl App {
         let n = self.items().len();
         // French keyboards type &é"'(- on the 1–6 keys.
         let code = match k.code {
-            KeyCode::Char(c) => KeyCode::Char("&é\"'(-è".chars().position(|x| x == c).map_or(c, |i| (b'1' + i as u8) as char)),
+            KeyCode::Char(c) => KeyCode::Char("&é\"'(-è_".chars().position(|x| x == c).map_or(c, |i| (b'1' + i as u8) as char)),
             c => c,
         };
         let shown = self.mode.pages();
@@ -1194,7 +1273,7 @@ impl App {
             KeyCode::Esc => self.goto(0),
             KeyCode::Left | KeyCode::BackTab => self.goto(turn(self.page, shown.len() - 1)),
             KeyCode::Right | KeyCode::Tab => self.goto(turn(self.page, 1)),
-            KeyCode::Char(c @ '1'..='7') => {
+            KeyCode::Char(c @ '1'..='8') => {
                 if let Some(p) = shown.get(c as usize - '1' as usize) {
                     self.goto(*p);
                 }
@@ -1419,7 +1498,9 @@ impl App {
         let keep = r.bottom().saturating_sub(self.items().len().min(4) as u16 + 1);
         'info: for (k, v) in self.info() {
             let kw = 18.min(w / 3);
-            for (i, l) in wrap(&v, w.saturating_sub(kw)).into_iter().enumerate() {
+            // Wrapping drops repeated spaces: a line that fits keeps its columns.
+            let lines = if v.chars().count() <= w.saturating_sub(kw) { vec![v] } else { wrap(&v, w.saturating_sub(kw)) };
+            for (i, l) in lines.into_iter().enumerate() {
                 if y >= keep {
                     break 'info;
                 }
@@ -1525,6 +1606,34 @@ fn bar(part: f64, w: usize) -> String {
     format!("{}{}", "█".repeat(n), "░".repeat(w - n))
 }
 
+/// The state of a PC, one line per subject.
+pub fn info_rows(i: &Info) -> Vec<(String, String)> {
+    let part = |a: u64, b: u64| if b > 0 { a as f64 / b as f64 } else { 0.0 };
+    let mut v = vec![("PC".to_string(), format!("{}, {}{}", i.name, i.os, if i.uptime > 0 { format!(", allumé depuis {}", human_time(i.uptime)) } else { String::new() }))];
+    let mut add = |k: &str, t: String| v.push((k.to_string(), t));
+    if !i.processor.is_empty() {
+        add("Matériel", format!("{}, {} coeurs logiques{}", i.processor, i.cores, i.graphics.iter().map(|g| format!(", {g}")).collect::<String>()));
+    }
+    add("Processeur", format!("{} {:>3.0} %", bar(i.cpu as f64 / 100.0, 16), i.cpu));
+    let m = part(i.mem_used, i.mem_total);
+    add("Mémoire", format!("{} {:>3.0} %  {} sur {}", bar(m, 16), m * 100.0, human_bytes(i.mem_used), human_bytes(i.mem_total)));
+    for d in &i.disks {
+        let f = 1.0 - part(d.free, d.total);
+        add(&format!("Disque {}", d.name), format!("{} {:>3.0} %  {} libres sur {}", bar(f, 16), f * 100.0, human_bytes(d.free), human_bytes(d.total)));
+    }
+    if !i.partial && !i.top.is_empty() {
+        add("Réseau", format!("reçoit {}/s, envoie {}/s", human_bytes(i.down), human_bytes(i.up)));
+    }
+    for (n, p) in i.top.iter().enumerate() {
+        add(if n == 0 { "Programmes" } else { "" }, format!("{:<22} {:>3.0} %  {}", cut(&p.name, 22), p.cpu, human_bytes(p.mem)));
+    }
+    if i.partial {
+        add("Le reste", "ce code ne donne accès qu'aux fichiers : disques et programmes restent privés".into());
+    }
+    add("PC-Link", i.version.clone());
+    v
+}
+
 /// "CPU ███░░ 34%   RAM ████░ 6.1 Go"
 fn load(p: &Pc, w: usize) -> Vec<Span<'static>> {
     let g = (w.saturating_sub(34) / 2).clamp(4, 14);
@@ -1586,6 +1695,34 @@ async fn snap(manage: Option<String>) -> Snap {
     Snap { server, agent, logs, installed, auto, claude, far }
 }
 
+/// Measures the PC on screen every second, apart from the rest: a slow link must not freeze the panel.
+fn look(rt: &Handle, tx: Sender<Msg>, on: std::sync::Arc<parking_lot::Mutex<(bool, String)>>) {
+    rt.spawn(async move {
+        let me = std::sync::Arc::new(parking_lot::Mutex::new(Meter::default()));
+        let mut last = String::new();
+        let mut at: Option<std::time::Instant> = None;
+        loop {
+            let (open, pc) = on.lock().clone();
+            // At once when another PC is chosen, else every second.
+            if !open || (pc == last && at.is_some_and(|t| t.elapsed() < Duration::from_secs(1))) {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
+            }
+            let r = if pc.is_empty() {
+                let me = me.clone();
+                tokio::task::spawn_blocking(move || me.lock().read(&host_name(), true)).await.map_err(|e| e.to_string())
+            } else {
+                let far = async { anyhow::Ok(serde_json::from_value::<Info>(crate::transport::ask(agent::open(&pc, Head { op: "info".into(), ..Default::default() }).await?).await?)?) };
+                far.await.map_err(|e| format!("{e:#}"))
+            };
+            (last, at) = (pc.clone(), Some(std::time::Instant::now()));
+            if tx.send(Msg::Info(pc, r)).is_err() {
+                return;
+            }
+        }
+    });
+}
+
 fn feed(rt: &Handle, tx: Sender<Msg>, manage: std::sync::Arc<parking_lot::Mutex<Option<String>>>) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
         while tx.send(Msg::Snap(Box::new({
@@ -1612,9 +1749,14 @@ pub fn run(rt: &Handle, page: usize, temp: Option<String>) -> Result<()> {
         app.submit(Do::AddTemp, c);
     }
     let mut poll = feed(rt, tx.clone(), app.manage.clone());
+    look(rt, tx.clone(), app.look.clone());
     std::thread::spawn(move || {
-        if let Some(r) = update::check_quietly() {
-            let _ = tx.send(Msg::Update(Some(r), false));
+        loop {
+            let r = update::check_quietly().filter(|_| !update::DONE.load(std::sync::atomic::Ordering::Relaxed));
+            if tx.send(Msg::Update(r, false)).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_secs(60));
         }
     });
     let mut dirty = true;
@@ -1690,6 +1832,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut a = App::new(rt.handle().clone(), channel().0);
         a.mode = Mode::Advanced;
+        a.latest = Some(VERSION.into());
         (rt, a)
     }
     fn render(a: &mut App, w: u16, h: u16) -> Vec<String> {
@@ -1734,7 +1877,7 @@ mod tests {
         for m in [Mode::Simple, Mode::Medium, Mode::Advanced] {
         a.mode = m;
         for (w, h) in [(120, 30), (80, 25), (60, 20), (40, 12), (20, 5), (200, 60)] {
-            for p in [0, 1, 2, 4, 5, 6] {
+            for p in [0, 1, 2, 4, 5, 6, 7] {
                 a.goto(p);
                 for _ in 0..a.items().len().max(1) {
                     let s = render(&mut a, w, h);
@@ -1767,6 +1910,50 @@ mod tests {
         a.pop = None;
         assert!(!press(&mut a, KeyCode::Esc));
         assert!(a.page == 0 && press(&mut a, KeyCode::Esc), "Esc on the dashboard closes the panel");
+    }
+
+    #[test]
+    fn update_buttons_only_where_they_are_useful() {
+        let (_rt, mut a) = app();
+        let mut s = sample();
+        for p in &mut s.agent.links[0].pcs {
+            p.version = VERSION.into();
+        }
+        a.on(Msg::Snap(Box::new(s.clone())));
+        assert!(a.updates().is_empty() && !render(&mut a, 120, 32).join("\n").contains("Mettre à jour"));
+        a.goto(5);
+        let t = render(&mut a, 120, 32).join("\n");
+        assert!(t.contains("à jour") && !t.contains("Mettre à jour") && !t.contains("Chercher"), "{t}");
+        // One of the two is behind; the other shares files only and cannot be updated from here.
+        for p in &mut s.agent.links[0].pcs {
+            p.version = "0.1.0".into();
+        }
+        a.on(Msg::Snap(Box::new(s.clone())));
+        a.goto(0);
+        let t = render(&mut a, 120, 32).join("\n");
+        assert!(t.contains("Mettre à jour PC-Link sur WIN7") && t.contains("0.1.0 -> ") && !t.contains("sur NAS"), "{t}");
+        s.agent.links[0].updating = "mise à jour".into();
+        a.on(Msg::Snap(Box::new(s)));
+        assert!(a.updates().is_empty(), "already under way");
+    }
+
+    #[test]
+    fn info_page_shows_the_chosen_pc() {
+        let (_rt, mut a) = app();
+        a.on(Msg::Snap(Box::new(sample())));
+        a.act(Do::Look("WIN7".into()));
+        assert!(a.look.lock().0, "measured while open");
+        let i = Info { name: "WIN7".into(), os: "Windows 7".into(), processor: "Core i5".into(), cores: 4, cpu: 37.0, mem_used: 3 << 30, mem_total: 8 << 30, disks: vec![crate::info::Volume { name: "C:".into(), free: 1 << 30, total: 4 << 30 }], top: vec![crate::info::Program { name: "java".into(), cpu: 30.0, mem: 2 << 30 }], ..Default::default() };
+        a.on(Msg::Info("AUTRE".into(), Ok(Info::default())));
+        assert!(a.looked.is_none(), "late answer of another PC");
+        a.on(Msg::Info("WIN7".into(), Ok(i)));
+        let t = render(&mut a, 110, 32).join("\n");
+        assert!(t.contains("java                    30 %") && t.contains("37 %") && t.contains("Disque C:") && t.contains("java") && t.contains("42 ms"), "{t}");
+        // An older PC-Link does not know the question.
+        a.on(Msg::Info("WIN7".into(), Err("opération inconnue (info) : mets PC-Link à jour".into())));
+        assert!(render(&mut a, 110, 32).join("\n").contains("après la mise à jour"));
+        a.goto(0);
+        assert!(!a.look.lock().0, "nothing is measured any more");
     }
 
     #[test]

@@ -19,6 +19,19 @@ pub struct Release {
     checked: u64,
 }
 
+/// The new program is on disk: this window is only waiting to be opened again.
+pub static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Latest published version, as far as we know.
+pub fn latest() -> Option<String> {
+    load_json::<Release>("update.json").map(|r| r.version).filter(|v| !v.is_empty())
+}
+
+/// Is a PC on `v` behind? Compared with what is published: that is what it would download.
+pub fn behind(v: &str, latest: Option<&str>) -> bool {
+    !v.is_empty() && newer(latest.unwrap_or(VERSION), v)
+}
+
 pub fn newer(a: &str, b: &str) -> bool {
     let v = |s: &str| s.trim_start_matches('v').split('.').map(|x| x.parse::<u32>().unwrap_or(0)).collect::<Vec<_>>();
     v(a) > v(b)
@@ -42,15 +55,17 @@ pub fn check() -> Result<Option<Release>> {
     Ok(Some(r).filter(|r| newer(&r.version, VERSION) && !r.url.is_empty()))
 }
 
-/// Same, but asks GitHub at most every six hours; silent when offline. Blocking.
+/// Same, but asks GitHub at most once an hour; silent when offline. Blocking.
 pub fn check_quietly() -> Option<Release> {
-    match load_json::<Release>("update.json").filter(|r| now().saturating_sub(r.checked) < 6 * 3600) {
+    match load_json::<Release>("update.json").filter(|r| now().saturating_sub(r.checked) < 3600) {
         Some(r) => Some(r).filter(|r| newer(&r.version, VERSION) && !r.url.is_empty()),
         None => match check() {
             Ok(r) => r,
             Err(_) => {
-                save_json("update.json", &Release { checked: now(), ..Default::default() });
-                None
+                // Offline: what we knew is still true. Ask again later.
+                let r = Release { checked: now(), ..load_json("update.json").unwrap_or_default() };
+                save_json("update.json", &r);
+                Some(r).filter(|r| newer(&r.version, VERSION) && !r.url.is_empty())
             }
         },
     }
@@ -83,12 +98,20 @@ pub fn apply(r: &Release) -> Result<String> {
         let _ = crate::manage::replace_exe(&tmp, &boot);
     }
     let _ = std::fs::remove_file(&tmp);
-    let _ = std::fs::remove_file(state_dir().join("update.json"));
+    DONE.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(format!("version {} installée. Relance PC-Link pour l'utiliser", r.version))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_a_pc_that_is_behind_is_offered_an_update() {
+        assert!(super::behind("0.3.0", Some("0.4.2")));
+        assert!(!super::behind("0.4.2", Some("0.4.2")));
+        // Not published yet: there is nothing to download.
+        assert!(!super::behind("0.4.2", Some("0.4.1")));
+        assert!(!super::behind("", Some("0.4.2")));
+    }
     #[test]
     fn versions() {
         assert!(super::newer("v0.10.0", "0.9.9"));

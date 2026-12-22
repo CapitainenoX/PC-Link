@@ -121,6 +121,15 @@ B reaches A by itself, so it needs no code of its own. When A changes
 its code, give the new one to B again (*Code du groupe*, or `--join`): it is never sent to members,
 because a stolen code is a reason to change it. In the panel: *Accès* → *groupe d'un autre PC*. Separate codes work side by side too.
 
+## State of each PC
+
+*Infos* (or *Mes PC* → a PC → *Infos et ressources*, or `pclink info [PC] [--json]`) shows its Windows,
+processor, graphics card, uptime, and live use of the processor, memory, disks and network, with the
+programs that weigh the most. It measures only while you look. A *files* code sees the processor and
+memory only, not the other disks nor the programs.
+
+An update button appears only for a PC that is behind the published version, on the home page and in its menu.
+
 ## Different codes for different people
 
 One PC can hand out several codes, each with its own folders, limits and rights: *Accès* (medium and advanced modes), or
