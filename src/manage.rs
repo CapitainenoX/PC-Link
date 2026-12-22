@@ -129,18 +129,23 @@ pub async fn up() -> Result<()> {
     Ok(())
 }
 
-/// Where "code in a text file" goes: the real Desktop, even when it was moved (OneDrive).
+/// Where "code in a text file" goes.
 pub fn code_file() -> PathBuf {
+    desktop().join("Code PC-Link.txt")
+}
+
+/// The real Desktop, even when it was moved (OneDrive).
+fn desktop() -> PathBuf {
     if let Some(d) = std::env::var_os("PCLINK_DESKTOP") {
-        return PathBuf::from(d).join("Code PC-Link.txt");
+        return d.into();
     }
     #[cfg(windows)]
     if let Some(d) = reg::get(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders", "Desktop").map(PathBuf::from).filter(|d| d.is_dir()) {
-        return d.join("Code PC-Link.txt");
+        return d;
     }
     let home = PathBuf::from(std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_default());
     let d = home.join("Desktop");
-    if d.is_dir() { d } else { home }.join("Code PC-Link.txt")
+    if d.is_dir() { d } else { home }
 }
 
 /// The code alone, so that "select all, copy" is enough.
@@ -172,10 +177,17 @@ pub fn replace_exe(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
     std::fs::create_dir_all(dir)?;
     let new = dst.with_extension("new");
     std::fs::copy(src, &new)?;
-    if dst.exists() {
-        std::fs::rename(dst, dst.with_extension(format!("old{}", now())))?;
+    let old = dst.exists().then(|| dst.with_extension(format!("old{}", now())));
+    if let Some(old) = &old {
+        std::fs::rename(dst, old)?;
     }
-    std::fs::rename(&new, dst)?;
+    if let Err(e) = std::fs::rename(&new, dst) {
+        // Never leave the PC without its program.
+        if let Some(old) = old {
+            let _ = std::fs::rename(old, dst);
+        }
+        return Err(e.into());
+    }
     for f in std::fs::read_dir(dir)?.flatten() {
         if f.file_name().to_string_lossy().starts_with("pclink.old") {
             let _ = std::fs::remove_file(f.path()); // fails while it still runs: next time
@@ -192,11 +204,7 @@ pub fn install() -> Result<String> {
     #[cfg(windows)]
     {
         let dir = install_dir().to_string_lossy().to_string();
-        let path = reg::get(&reg::env(), "Path").unwrap_or_default();
-        if !path.split(';').any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(&dir)) {
-            reg::set(&reg::env(), "Path", &if path.is_empty() { dir.clone() } else { format!("{};{dir}", path.trim_end_matches(';')) }, true)?;
-            reg::broadcast();
-        }
+        command()?;
         let k = reg::uninstall();
         let q = format!("\"{}\"", exe.display());
         for (n, v) in [
@@ -209,12 +217,82 @@ pub fn install() -> Result<String> {
         ] {
             reg::set(&k, n, v, false)?;
         }
-        shortcut(&exe)?;
+        shortcut(&exe, &start_menu())?;
+        if let Some(p) = desktop_icon() {
+            shortcut(&exe, &p)?;
+        }
         if autostart() {
             set_autostart(true)?; // point it at the installed copy
         }
     }
-    Ok(format!("installé dans {}. Ouvre un nouveau terminal et tape : pclink", install_dir().display()))
+    Ok("PC-Link est installé : icône sur le Bureau et dans le menu Démarrer. La commande « pclink » marche dans tout nouveau terminal".into())
+}
+
+/// Make `pclink` known to terminals (PATH) and to Win+R.
+#[cfg(windows)]
+fn command() -> Result<()> {
+    let dir = install_dir().to_string_lossy().to_string();
+    let path = reg::get(&reg::env(), "Path").unwrap_or_default();
+    if !path.split(';').any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(&dir)) {
+        reg::set(&reg::env(), "Path", &if path.is_empty() { dir.clone() } else { format!("{};{dir}", path.trim_end_matches(';')) }, true)?;
+        reg::broadcast();
+    }
+    reg::set(&reg::app(), "", &installed_exe().to_string_lossy(), false)
+}
+
+/// One line of the installation check.
+pub struct Check {
+    pub name: &'static str,
+    pub ok: bool,
+    pub info: String,
+}
+
+/// Is the installed copy complete, and does it really start? Empty when PC-Link is only used from its file.
+pub fn check() -> Vec<Check> {
+    let mut v = vec![];
+    #[cfg(windows)]
+    if installed() || reg::get(&reg::uninstall(), "InstallLocation").is_some() {
+        let dir = install_dir().to_string_lossy().to_string();
+        // Run it: a file that is there can still be damaged or blocked.
+        let out = hidden(Command::new(installed_exe()).arg("version")).output().ok().filter(|o| o.status.success());
+        let ver = out.map(|o| String::from_utf8_lossy(&o.stdout).trim().trim_start_matches("pclink ").to_string());
+        v.push(match ver {
+            Some(ver) if crate::update::newer(VERSION, &ver) => Check { name: "Programme", ok: false, info: format!("version {ver}, ce fichier est plus récent ({VERSION})") },
+            Some(ver) => Check { name: "Programme", ok: true, info: format!("version {ver}, démarre bien") },
+            None => Check { name: "Programme", ok: false, info: if installed() { "présent mais ne démarre pas" } else { "disparu" }.into() },
+        });
+        let path = reg::get(&reg::env(), "Path").unwrap_or_default();
+        let ok = path.split(';').any(|p| p.trim_end_matches('\\').eq_ignore_ascii_case(&dir));
+        v.push(Check { name: "Commande", ok, info: if ok { "« pclink » dans tout nouveau terminal" } else { "« pclink » n'est plus connu des terminaux" }.into() });
+        for (name, p) in [("Menu Démarrer", Some(start_menu())), ("Bureau", desktop_icon())] {
+            if let Some(p) = p {
+                let ok = p.is_file();
+                v.push(Check { name, ok, info: if ok { "icône en place" } else { "pas d'icône" }.into() });
+            }
+        }
+    }
+    v
+}
+
+/// Installed, then damaged by something else (a cleaner, an antivirus, another installer rewriting
+/// PATH): put back what is missing. Does nothing after a real uninstall.
+pub fn repair() {
+    // A test profile must not touch the real installation.
+    if std::env::var_os("PCLINK_HOME").is_some() && std::env::var_os("PCLINK_INSTALL_DIR").is_none() {
+        return;
+    }
+    #[cfg(windows)]
+    if reg::get(&reg::uninstall(), "InstallLocation").is_some() {
+        let r = if installed() {
+            let r = command();
+            if start_menu().is_file() { r } else { r.and_then(|_| shortcut(&installed_exe(), &start_menu())) }
+        } else {
+            install().map(|_| log("client", "WARN", "l'installation avait disparu : remise en place"))
+        };
+        if let Err(e) = r {
+            log("client", "WARN", &format!("réparation de l'installation : {e:#}"));
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -222,19 +300,25 @@ fn start_menu() -> PathBuf {
     std::env::var_os("PCLINK_INSTALL_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(std::env::var_os("APPDATA").unwrap_or_default()).join(r"Microsoft\Windows\Start Menu\Programs")).join("PC-Link.lnk")
 }
 
+/// Tests that install elsewhere leave the real Desktop alone.
 #[cfg(windows)]
-fn shortcut(exe: &std::path::Path) -> Result<()> {
+fn desktop_icon() -> Option<PathBuf> {
+    (std::env::var_os("PCLINK_INSTALL_DIR").is_none() || std::env::var_os("PCLINK_DESKTOP").is_some()).then(|| desktop().join("PC-Link.lnk"))
+}
+
+#[cfg(windows)]
+fn shortcut(exe: &std::path::Path, at: &std::path::Path) -> Result<()> {
     let vbs = state_dir().join("shortcut.vbs");
     let t = format!(
         "Set s=CreateObject(\"WScript.Shell\").CreateShortcut(\"{}\")\r\ns.TargetPath=\"{}\"\r\ns.WorkingDirectory=\"%USERPROFILE%\"\r\ns.Description=\"PC-Link\"\r\ns.Save\r\n",
-        start_menu().display(),
+        at.display(),
         exe.display()
     );
     std::fs::write(&vbs, utf16(&t))?;
     let ok = hidden(Command::new("wscript.exe").arg("//B").arg(&vbs)).status()?.success();
     let _ = std::fs::remove_file(&vbs);
     if !ok {
-        bail!("raccourci du menu Démarrer impossible");
+        bail!("raccourci impossible : {}", at.display());
     }
     Ok(())
 }
@@ -271,7 +355,11 @@ pub async fn uninstall() -> Result<String> {
             }
         }
         reg::delete_tree(&reg::uninstall());
+        reg::delete_tree(&reg::app());
         let _ = std::fs::remove_file(start_menu());
+        if let Some(p) = desktop_icon() {
+            let _ = std::fs::remove_file(p);
+        }
     }
     let exe = installed_exe();
     if std::env::current_exe().ok().as_ref() == Some(&exe) {
@@ -352,6 +440,9 @@ mod reg {
     }
     pub fn uninstall() -> String {
         base(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PC-Link")
+    }
+    pub fn app() -> String {
+        base(r"Software\Microsoft\Windows\CurrentVersion\App Paths\pclink.exe")
     }
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()

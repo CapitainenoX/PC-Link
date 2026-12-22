@@ -19,7 +19,10 @@ keeps working.
 
 You can close the window on both sides: sharing and connections keep running in the background.
 
-*Installer PC-Link sur ce PC* adds the Start menu entry and the `pclink` command everywhere.
+The same exe is the portable app and the installer: *Réglages* → *Installation* checks, installs, repairs or
+removes it. Installing adds an icon on the Desktop and in the Start menu, and the `pclink` command in
+every new terminal. If something later breaks it (a cleaner, another installer), PC-Link repairs itself at
+its next start. `pclink install --check` tells what is in place.
 
 *Copier le code* fills the clipboard. *Mettre le code dans un fichier TXT* writes it to
 `Code PC-Link.txt` on the Desktop (also done by itself if copying fails); delete it once used, since

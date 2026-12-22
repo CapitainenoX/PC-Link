@@ -51,6 +51,8 @@ enum Do {
     Pair(std::net::SocketAddr, String),
     // settings
     Install,
+    Installation,
+    AskUninstall,
     Uninstall,
     Auto,
     Setup,
@@ -516,7 +518,7 @@ impl App {
                 v.push(it(if self.scanning { "Recherche en cours…" } else { "Chercher à nouveau" }, "l'autre PC doit être en train de partager", Do::Scan));
             }
             5 => {
-                v.push(if self.s.installed { it("Désinstaller PC-Link", "tes codes sont gardés", Do::Uninstall) } else { it("Installer PC-Link sur ce PC", "menu Démarrer + commande « pclink »", Do::Install) });
+                v.push(it("Installation", if self.s.installed { "installé : vérifier, réparer, désinstaller" } else { "version portable : vérifier, installer sur ce PC" }, Do::Installation));
                 if cfg!(windows) {
                     v.push(it(format!("{} Démarrage automatique", onoff(self.s.auto)), "partage et connexions reviennent à l'ouverture de session", Do::Auto));
                     v.push(it("Optimiser Windows (admin)", "fichiers de plus de 50 Mo, pare-feu du réseau local", Do::Setup));
@@ -762,8 +764,45 @@ impl App {
                     Ok(if yes { "Code envoyé" } else { "Demande refusée" }.into())
                 });
             }
-            Do::Install => self.job("installation", async { tokio::task::spawn_blocking(manage::install).await? }),
-            Do::Uninstall => self.job("désinstallation", manage::uninstall()),
+            Do::Install => {
+                self.pop = None;
+                self.job("installation", async { tokio::task::spawn_blocking(manage::install).await? });
+            }
+            Do::Installation => {
+                let checks = manage::check();
+                let mut text: Vec<String> = checks.iter().map(|c| format!("[{}] {:<15}{}", if c.ok { "x" } else { "!" }, c.name, c.info)).collect();
+                let mut items = vec![];
+                if checks.is_empty() {
+                    text.push("Version portable : PC-Link marche depuis son fichier, rien n'est installé.".into());
+                    text.push("Installer ajoute une icône sur le Bureau, une dans le menu Démarrer et la commande « pclink ».".into());
+                    items.push(it("Installer sur ce PC", "", Do::Install));
+                } else {
+                    let ok = checks.iter().all(|c| c.ok);
+                    text.push(String::new());
+                    text.push(if ok { "Tout est en place." } else { "Il manque quelque chose : Réparer le remet." }.into());
+                    if !ok {
+                        items.push(it("Réparer", "", Do::Install));
+                    }
+                }
+                items.push(it("Vérifier à nouveau", "", Do::Installation));
+                if !checks.is_empty() {
+                    items.push(it("Désinstaller", "tes codes sont gardés", Do::AskUninstall));
+                }
+                items.push(it("Retour", "", Do::Close));
+                self.pop = Some(Pop::Menu { title: "Installation".into(), text, items, sel: 0 });
+            }
+            Do::AskUninstall => {
+                self.pop = Some(Pop::Menu {
+                    title: "Désinstaller PC-Link ?".into(),
+                    text: vec!["Le partage et les connexions s'arrêtent. L'icône et la commande « pclink » disparaissent. Tes codes sont gardés.".into()],
+                    items: vec![it("Annuler", "", Do::Installation), it("Désinstaller", "", Do::Uninstall)],
+                    sel: 0,
+                });
+            }
+            Do::Uninstall => {
+                self.pop = None;
+                self.job("désinstallation", manage::uninstall());
+            }
             Do::Auto => {
                 let on = !self.s.auto;
                 self.job("réglage", async move { manage::set_autostart(on).map(|_| if on { "Démarrage automatique activé" } else { "Démarrage automatique désactivé" }.into()) });

@@ -77,7 +77,7 @@ PLUSIEURS CODES (chacun ses dossiers et ses droits ; --pc NOM pour un PC que tu 
   pclink access code NOM [--new]  pclink access pause|resume|remove NOM
 
 PC-LINK
-  pclink install | uninstall      pclink autostart on|off
+  pclink install [--check] | uninstall      pclink autostart on|off
   pclink update [PC]              met à jour ce PC, ou un PC connecté (son code ne change pas)
   pclink setup                    pclink logs [N]             pclink version
 
@@ -189,6 +189,7 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let Some(cmd) = args.first().cloned() else {
         if tty {
+            manage::repair();
             ui::panel::run(rt.handle(), 0, None)?;
         } else {
             print!("{HELP}");
@@ -199,7 +200,10 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
     match cmd.as_str() {
         "help" | "--help" | "-h" | "/?" => print!("{HELP}"),
         "version" | "--version" | "-V" => println!("pclink {VERSION}"),
-        "panel" | "dashboard" => ui::panel::run(rt.handle(), 0, None)?,
+        "panel" | "dashboard" => {
+            manage::repair();
+            ui::panel::run(rt.handle(), 0, None)?
+        }
         "terminal" | "t" => {
             if !tty {
                 bail!("le terminal s'ouvre dans une vraie console. Pour un script : pclink <commande>");
@@ -273,7 +277,10 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
         "find" => return rt.block_on(find(rest.first().map(|s| s.as_str()))),
         "share" => return rt.block_on(share(&Opts::parse(rest, &VALUED, false)?)),
         "serve" => rt.block_on(server::run(Config::load().unwrap_or_default()))?,
-        "agent" => rt.block_on(agent::run())?,
+        "agent" => {
+            manage::repair();
+            rt.block_on(agent::run())?
+        }
         "up" => rt.block_on(manage::up())?,
         "stop" => println!("{}", if rt.block_on(manage::stop_server()) { "partage arrêté" } else { "aucun partage en cours" }),
         "code" => {
@@ -296,6 +303,16 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             if tty && ui::copy(&c) {
                 eprintln!("(copié)");
             }
+        }
+        "install" if rest.iter().any(|a| a == "--check") => {
+            let c = manage::check();
+            if c.is_empty() {
+                println!("version portable : rien n'est installé (pclink install pour installer)");
+            }
+            for c in &c {
+                println!("[{}] {:<15}{}", if c.ok { "x" } else { "!" }, c.name, c.info);
+            }
+            return Ok(i32::from(c.is_empty() || c.iter().any(|c| !c.ok)));
         }
         "install" => println!("{}", manage::install()?),
         "uninstall" => println!("{}", rt.block_on(manage::uninstall())?),
