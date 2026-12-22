@@ -243,10 +243,8 @@ impl Mux {
         let (dead_tx, dead) = watch::channel(false);
         let (stop, mut stopped) = watch::channel(false);
         tokio::spawn(async move {
-            let mut cfg = yamux::Config::default();
-            // One block of data per encrypted message (header included), instead of four small ones.
-            cfg.set_split_send_size(MAX_PLAIN - 12);
-            let mut conn = yamux::Connection::new(ns, cfg, if client { yamux::Mode::Client } else { yamux::Mode::Server });
+            // Its small default blocks are the fast ones: larger ones made uploads a third slower.
+            let mut conn = yamux::Connection::new(ns, yamux::Config::default(), if client { yamux::Mode::Client } else { yamux::Mode::Server });
             let mut want: Option<Opener> = None;
             let mut open = true;
             let drive = std::future::poll_fn(|cx| {

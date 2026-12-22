@@ -62,9 +62,15 @@ fn tuned() -> iroh::endpoint::QuicTransportConfig {
     iroh::endpoint::QuicTransportConfig::builder().stream_receive_window((16u32 << 20).into()).send_window(32 << 20).build()
 }
 
+/// Ask the router (UPnP, PCP, NAT-PMP) for a way in, so that the two PCs talk directly instead of through
+/// a relay. It only leads to this encrypted endpoint. `PCLINK_NO_UPNP=1` leaves the router alone.
+fn router() -> iroh::endpoint::PortmapperConfig {
+    if std::env::var_os("PCLINK_NO_UPNP").is_some() { iroh::endpoint::PortmapperConfig::Disabled } else { Default::default() }
+}
+
 /// Open the server side. Returns the address part of the code.
 pub async fn listen() -> Result<(Endpoint, String)> {
-    let ep = Endpoint::builder(presets::N0).transport_config(tuned()).secret_key(identity()).alpns(vec![ALPN.to_vec()]).bind().await.map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    let ep = Endpoint::builder(presets::N0).transport_config(tuned()).portmapper_config(router()).secret_key(identity()).alpns(vec![ALPN.to_vec()]).bind().await.map_err(|e| anyhow::anyhow!("{e:#}"))?;
     let base = format!("iroh:{}", ep.id());
     Ok((ep, base))
 }
@@ -86,7 +92,7 @@ pub async fn accept(ep: &Endpoint) -> Option<impl Future<Output = Result<(Io, Co
 pub async fn dial(base: &str) -> Result<(Io, Connection)> {
     static EP: tokio::sync::OnceCell<Endpoint> = tokio::sync::OnceCell::const_new();
     let id: EndpointId = base.trim_start_matches("iroh:").parse().ok().context("code invalide (adresse)")?;
-    let ep = EP.get_or_try_init(|| async { Endpoint::builder(presets::N0).transport_config(tuned()).bind().await.map_err(|e| anyhow::anyhow!("réseau : {e:#}")) }).await?;
+    let ep = EP.get_or_try_init(|| async { Endpoint::builder(presets::N0).transport_config(tuned()).portmapper_config(router()).bind().await.map_err(|e| anyhow::anyhow!("réseau : {e:#}")) }).await?;
     // Knock at every relay at once: no directory lookup to wait for.
     let mut to = EndpointAddr::new(id);
     for r in iroh::defaults::prod::default_relay_map().urls::<Vec<_>>() {

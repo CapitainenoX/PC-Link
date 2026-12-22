@@ -364,7 +364,7 @@ impl App {
 /// Returns when the user leaves; terminals keep running on their PC.
 pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
     rt.block_on(agent::ensure())?;
-    let (ev, mut rx) = unbounded_channel();
+    let (ev, mut from_links) = unbounded_channel();
     let s = tui.t.size()?;
     let mut app = App {
         rt: rt.clone(),
@@ -394,6 +394,17 @@ pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
             tokio::time::sleep(Duration::from_millis(wait)).await;
         }
     });
+    let wake = std::sync::Arc::new(Wake::new());
+    let (tx, rx) = std::sync::mpsc::channel();
+    let w2 = wake.clone();
+    rt.spawn(async move {
+        while let Some(e) = from_links.recv().await {
+            if tx.send(e).is_err() {
+                return;
+            }
+            w2.ring();
+        }
+    });
     let mut dirty = true;
     let mut drawn = Instant::now();
     loop {
@@ -409,9 +420,7 @@ pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
             tui.t.draw(|f| app.draw(f))?;
             (dirty, drawn) = (false, Instant::now());
         }
-        if !event::poll(Duration::from_millis(8))? {
-            continue;
-        }
+        wake.wait();
         // Take everything already typed or pasted before drawing again.
         while event::poll(Duration::ZERO)? {
             dirty = true;
@@ -448,8 +457,87 @@ pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
     }
 }
 
+/// Sleeps until a key is pressed or a link has something to show, whichever comes first. Looking at both
+/// in turn would add up to 15 ms (one tick of the Windows clock) to every character.
+struct Wake {
+    #[cfg(windows)]
+    h: [windows_sys::Win32::Foundation::HANDLE; 2],
+}
+#[cfg(windows)]
+unsafe impl Send for Wake {}
+#[cfg(windows)]
+unsafe impl Sync for Wake {}
+#[cfg(windows)]
+impl Wake {
+    fn new() -> Wake {
+        use windows_sys::Win32::{Storage::FileSystem::*, System::Threading::CreateEventW};
+        let name: Vec<u16> = "CONIN$\0".encode_utf16().collect();
+        unsafe {
+            Wake {
+                h: [
+                    CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()),
+                    CreateFileW(name.as_ptr(), FILE_GENERIC_READ | FILE_GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()),
+                ],
+            }
+        }
+    }
+    fn ring(&self) {
+        unsafe { windows_sys::Win32::System::Threading::SetEvent(self.h[0]) };
+    }
+    fn wait(&self) {
+        use windows_sys::Win32::{Foundation::*, System::Threading::*};
+        let n = if self.h[1] == INVALID_HANDLE_VALUE { 1 } else { 2 };
+        // The timeout is for the clock on screen and the window size.
+        if unsafe { WaitForMultipleObjects(n, self.h.as_ptr(), 0, 50) } == WAIT_FAILED {
+            std::thread::sleep(Duration::from_millis(8));
+        }
+    }
+}
+#[cfg(windows)]
+impl Drop for Wake {
+    fn drop(&mut self) {
+        for h in self.h {
+            unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+        }
+    }
+}
+#[cfg(not(windows))]
+impl Wake {
+    fn new() -> Wake {
+        Wake {}
+    }
+    fn ring(&self) {}
+    fn wait(&self) {
+        let _ = event::poll(Duration::from_millis(8));
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn output_wakes_the_screen_at_once() {
+        let w = std::sync::Arc::new(super::Wake::new());
+        let mut v: Vec<_> = (0..20)
+            .map(|_| {
+                let (w2, (tx, rx)) = (w.clone(), std::sync::mpsc::channel());
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    tx.send(std::time::Instant::now()).unwrap();
+                    w2.ring();
+                });
+                loop {
+                    w.wait();
+                    if let Ok(t) = rx.try_recv() {
+                        return t.elapsed();
+                    }
+                }
+            })
+            .collect();
+        v.sort();
+        assert!(v[10] < std::time::Duration::from_millis(3), "{v:?}");
+    }
+
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
 

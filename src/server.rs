@@ -1029,9 +1029,14 @@ impl Server {
             self.take_ps().await
         } else if cfg!(windows) {
             let mut c = Command::new("cmd.exe");
+            piped(&mut c);
             #[cfg(windows)]
-            c.raw_arg(format!("/d /s /c \"chcp 65001>nul & {}\"", h.cmd));
-            piped(&mut c).current_dir(&dir).spawn().map_err(Into::into)
+            if ready_console() {
+                c.creation_flags(0).raw_arg(format!("/d /s /c \"{}\"", h.cmd));
+            } else {
+                c.raw_arg(format!("/d /s /c \"chcp 65001>nul & {}\"", h.cmd));
+            }
+            c.current_dir(&dir).spawn().map_err(Into::into)
         } else {
             piped(Command::new("/bin/sh").args(["-c", &h.cmd])).current_dir(&dir).spawn().map_err(Into::into)
         };
@@ -1273,6 +1278,30 @@ async fn attach(sess: &Arc<Session>, s: MuxStream) -> Result<()> {
     }
     let _ = wr.shutdown().await;
     Ok(())
+}
+
+/// The background server has a console of its own that nobody sees. Commands that use it, already set
+/// to UTF-8, start twice as fast as with a new console and `chcp` each time.
+#[cfg(windows)]
+fn ready_console() -> bool {
+    use windows_sys::Win32::System::Console::*;
+    unsafe extern "system" fn ignore(_: u32) -> i32 {
+        1
+    }
+    static HIDDEN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    unsafe {
+        // Started by hand in a visible window: leave that window alone.
+        let ok = *HIDDEN.get_or_init(|| {
+            let ok = GetConsoleCP() != 0 && GetConsoleWindow().is_null();
+            if ok {
+                // A command that sends Ctrl+Break around must not stop the share.
+                SetConsoleCtrlHandler(Some(ignore), 1);
+            }
+            ok
+        });
+        // Each time: a command may have changed it.
+        ok && SetConsoleOutputCP(65001) != 0 && SetConsoleCP(65001) != 0
+    }
 }
 
 fn piped(c: &mut Command) -> &mut Command {

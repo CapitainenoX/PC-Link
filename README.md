@@ -147,6 +147,9 @@ reading the other codes. *Files* is the level for everybody else.
 - Over the Internet, PCs find each other with [iroh](https://iroh.computer): they meet through its public
   relays, then talk directly whenever their networks allow it. Relays see addresses and encrypted bytes,
   nothing else. `--cloudflare` uses a Cloudflare tunnel instead (also the automatic fallback).
+- To let the two PCs talk directly (faster than through a relay), PC-Link asks the router to open one
+  port for it (UPnP, NAT-PMP or PCP). It only leads to PC-Link's encrypted endpoint. Set the variable
+  `PCLINK_NO_UPNP=1` to leave the router alone.
 - Every connection is encrypted between the two PCs with Noise (`NNpsk0`, X25519,
   AES-256-GCM), with new keys each time (ChaCha20-Poly1305 with a PC still on 0.4.0 or older). The secret in the code is never sent: Cloudflare and
   the Wi-Fi only carry unreadable bytes, and a recorded session cannot be decrypted later.
