@@ -97,7 +97,8 @@ fn main() {
     let code = match run(&rt, args) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("pclink : {e:#}");
+            // It may quote another PC.
+            eprintln!("pclink : {}", format!("{e:#}").replace(|c: char| c.is_control() && c != '\n', ""));
             common::log("client", "WARN", &format!("{e:#}"));
             hold_window();
             255

@@ -68,7 +68,7 @@ async fn link(key: u64, pc: String, mut id: u64, shell: String, mut size: (u16, 
                         m = f.recv() => match m {
                             Some((T_OUT, d)) => { if ev.send(Ev::Out(key, d)).is_err() { return } }
                             Some((T_META, d)) => {
-                                let v: serde_json::Value = serde_json::from_slice(&d).unwrap_or_default();
+                                let v = crate::transport::parse(&String::from_utf8_lossy(&d)).unwrap_or_default();
                                 id = v["id"].as_u64().unwrap_or(id);
                                 // A window of that PC keeps its own size.
                                 let n = |k: &str| v[k].as_u64().unwrap_or(80) as u16;

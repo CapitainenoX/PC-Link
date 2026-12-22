@@ -92,7 +92,7 @@ pub async fn upload(code: &str, pc: &str, local: &str, remote: &str) -> Result<S
         a = read_line(&mut rd) => a?,
         e = send => { e?; unreachable!() }
     };
-    let v: serde_json::Value = serde_json::from_str(&answer)?;
+    let v = parse(&answer)?;
     if let Some(e) = v["err"].as_str() {
         bail!("{e}");
     }
@@ -101,7 +101,7 @@ pub async fn upload(code: &str, pc: &str, local: &str, remote: &str) -> Result<S
 
 pub async fn download(code: &str, pc: &str, remote: &str, local: &str) -> Result<String> {
     let mut s = tokio::io::BufReader::with_capacity(256 * 1024, stream(code, pc, Head { op: "get".into(), cwd: remote.into(), ..Default::default() }).await?);
-    let v: serde_json::Value = serde_json::from_str(&read_line(&mut s).await?)?;
+    let v = parse(&read_line(&mut s).await?)?;
     if let Some(e) = v["err"].as_str() {
         bail!("{e}");
     }

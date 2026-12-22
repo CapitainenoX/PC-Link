@@ -193,7 +193,7 @@ pub async fn request_code(to: SocketAddr, show: impl FnOnce(String)) -> Result<S
     let theirs = c.recv(10).await?;
     c.send(&mine).await?;
     show(number(&c.hash, &mine, &theirs));
-    let a: Answer = serde_json::from_slice(&c.recv(130).await?)?;
+    let a: Answer = serde_json::from_value(crate::transport::parse(&String::from_utf8_lossy(&c.recv(130).await?))?)?;
     if !a.err.is_empty() {
         bail!("{}", a.err);
     }

@@ -706,7 +706,7 @@ pub async fn open(pc: &str, head: Head) -> Result<BoxIo> {
     ensure().await?;
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
     let mut s = door(Req { op: "open".into(), pc: pc.into(), local_cwd: cwd, head, ..Default::default() }).await?;
-    let v: Value = serde_json::from_str(&read_line(&mut s).await?)?;
+    let v = parse(&read_line(&mut s).await?)?;
     if let Some(e) = v.get("err").and_then(|e| e.as_str()) {
         bail!("{e}");
     }

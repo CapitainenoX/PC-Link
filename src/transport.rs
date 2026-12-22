@@ -373,6 +373,36 @@ pub fn frames<R: AsyncRead + Send + Unpin + 'static>(mut r: R) -> mpsc::Receiver
     rx
 }
 
+/// Text from another PC ends up on a screen: a control character in it (an escape sequence in the name
+/// of a program or a folder) would be obeyed by the terminal. Only messages may have several lines.
+pub fn tame(v: &mut serde_json::Value) {
+    fn clean(s: &mut String, lines: bool) {
+        if s.chars().any(|c| c.is_control()) {
+            *s = s.chars().filter(|c| !c.is_control() || (lines && *c == '\n')).collect();
+        }
+    }
+    match v {
+        serde_json::Value::String(s) => clean(s, false),
+        serde_json::Value::Array(a) => a.iter_mut().for_each(tame),
+        serde_json::Value::Object(o) => {
+            for (k, v) in o.iter_mut() {
+                match v {
+                    serde_json::Value::String(s) => clean(s, k == "err" || k == "message"),
+                    v => tame(v),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A line of JSON from another PC.
+pub fn parse(l: &str) -> Result<serde_json::Value> {
+    let mut v = serde_json::from_str(l)?;
+    tame(&mut v);
+    Ok(v)
+}
+
 /// One question, one JSON answer. `{"err": …}` becomes an error.
 pub async fn ask<S: Io>(s: S) -> Result<serde_json::Value> {
     ask_for(s, 20).await
@@ -386,7 +416,7 @@ pub async fn ask_for<S: Io>(mut s: S, secs: u64) -> Result<serde_json::Value> {
     if l.is_empty() {
         bail!("connexion fermée");
     }
-    let v: serde_json::Value = serde_json::from_str(&l)?;
+    let v = parse(&l)?;
     if let Some(e) = v.get("err").and_then(|e| e.as_str()) {
         bail!("{e}");
     }
@@ -529,6 +559,12 @@ mod tests {
         let k = random();
         let (c, s) = pair(k, k, OLD).await;
         assert!(c.err().unwrap().is::<Denied>() && s.is_err());
+    }
+
+    #[test]
+    fn text_from_another_pc_cannot_drive_the_terminal() {
+        let v = parse(r#"[{"name":"a\u001b]0;x\u0007b\nc","top":[{"name":"\u009b2Jz"}],"n":3},{"err":"un\ndeux\u001b[2J"}]"#).unwrap();
+        assert_eq!(v.to_string(), r#"[{"name":"a]0;xbc","top":[{"name":"2Jz"}],"n":3},{"err":"un\ndeux[2J"}]"#);
     }
 
     #[tokio::test]
