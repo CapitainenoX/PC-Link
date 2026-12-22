@@ -770,7 +770,7 @@ impl App {
             }
             Do::Installation => {
                 let checks = manage::check();
-                let mut text: Vec<String> = checks.iter().map(|c| format!("[{}] {:<15}{}", if c.ok { "x" } else { "!" }, c.name, c.info)).collect();
+                let mut text: Vec<String> = checks.iter().map(|c| format!("[{}] {} : {}", if c.ok { "x" } else { "!" }, c.name, c.info)).collect();
                 let mut items = vec![];
                 if checks.is_empty() {
                     text.push("Version portable : PC-Link marche depuis son fichier, rien n'est installé.".into());
