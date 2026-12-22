@@ -61,16 +61,6 @@ struct Disk {
     dav: DavHandler,
 }
 
-/// Who is on the other end of a connection.
-#[derive(Clone, Copy, PartialEq)]
-enum From {
-    /// The panel or the commands of this very PC.
-    Local,
-    /// The main PC of the group this one joined.
-    Hub,
-    Remote,
-}
-
 struct Node {
     mux: Mux,
     pc: Pc,
@@ -102,8 +92,6 @@ pub struct Server {
     started: u64,
     load: Mutex<Load>,
     warm: tokio::sync::Mutex<VecDeque<(Instant, Child)>>,
-    /// Group this PC belongs to (its code can change while connected).
-    hub: Mutex<Option<Link>>,
     stop: watch::Sender<bool>,
 }
 
@@ -201,6 +189,33 @@ fn free_space(p: &Path) -> (u64, u64) {
     }
 }
 
+/// `rel` inside `root`, or an error. "x/D:evil" and "..\\x" must not get out: on Windows, pushing a
+/// component with a drive prefix replaces the whole path.
+fn within(root: &Path, rel: &str) -> Result<PathBuf> {
+    let mut out = root.to_path_buf();
+    for part in rel.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            _ if part == ".." || part.contains([':', '\0']) => bail!("chemin hors du dossier partagé"),
+            _ if Path::new(part).components().eq([Component::Normal(part.as_ref())]) => out.push(part),
+            _ => bail!("chemin hors du dossier partagé"),
+        }
+    }
+    // A link already in the folder may lead elsewhere: compare the real locations.
+    let real = root.canonicalize()?;
+    let near = out.ancestors().find_map(|p| p.canonicalize().ok()).context("chemin introuvable")?;
+    if !near.starts_with(&real) {
+        bail!("chemin hors du dossier partagé");
+    }
+    Ok(out)
+}
+
+/// WebDAV path whose decoded form could be read as another drive or parent folder by Windows.
+fn sneaky(path: &str) -> bool {
+    let p = percent_encoding::percent_decode_str(path).decode_utf8_lossy().to_string();
+    p.contains(['\\', ':', '\0']) || p.split('/').any(|s| s == "..")
+}
+
 /// "D:\dev\mc" → "mc", "E:\" → "E", unique within the PC.
 fn disk_name(p: &Path, used: &[Disk]) -> String {
     let base: String = p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| p.to_string_lossy().chars().filter(|c| c.is_alphanumeric()).collect());
@@ -239,7 +254,6 @@ impl Server {
             started: now(),
             load: Default::default(),
             warm: Default::default(),
-            hub: Mutex::new(None),
             stop: watch::channel(false).0,
         }))
     }
@@ -254,18 +268,10 @@ impl Server {
         self.base.send_replace((base, msg));
     }
 
-    async fn rotate(&self) -> Option<String> {
+    /// The new code is sent to nobody, not even to members of the group: knowing the old code is
+    /// all they ever proved, and a leaked one is the very reason to change it.
+    fn rotate(&self) -> Option<String> {
         let k = random();
-        // Members of the group follow: they learn the new code over their encrypted link before the cut.
-        let base = self.base.borrow().0.clone();
-        let nodes: Vec<Mux> = self.nodes.lock().values().map(|n| n.mux.clone()).collect();
-        if let Some(base) = base {
-            let cmd = Link { base, key: k }.encode();
-            for m in nodes {
-                let h = Head { op: "rekey".into(), cmd: cmd.clone(), ..Default::default() };
-                let _ = tokio::time::timeout(Duration::from_secs(3), async { ask(m.open(&h).await?).await }).await;
-            }
-        }
         *self.key.lock() = k;
         let _ = write_private(&state_dir().join("server.key"), hex(&k));
         for (_, m) in self.muxes.lock().drain(..) {
@@ -338,23 +344,15 @@ impl Server {
         if self.cfg.terminal {
             return Ok(self.dir(&Head { cwd: String::new(), ..h.clone() }).join(&h.cwd));
         }
-        let mut out = self.disks.get(h.share.unwrap_or(0)).context("aucun dossier partagé")?.path.clone();
-        for c in Path::new(&h.cwd).components() {
-            match c {
-                Component::Normal(p) => out.push(p),
-                Component::CurDir => {}
-                _ => bail!("chemin hors du dossier partagé"),
-            }
-        }
-        Ok(out)
+        within(&self.disks.get(h.share.unwrap_or(0)).context("aucun dossier partagé")?.path, &h.cwd)
     }
 
-    fn spawn_mux(self: &Arc<Self>, ns: NoiseStream, client: bool, from: From) -> Mux {
+    fn spawn_mux(self: &Arc<Self>, ns: NoiseStream, client: bool, local: bool) -> Mux {
         let st = self.clone();
         Mux::new(ns, client, move |s| {
             let st = st.clone();
             tokio::spawn(async move {
-                if let Err(e) = st.handle(s, from).await {
+                if let Err(e) = st.handle(s, local).await {
                     log("WARN", format!("{e:#}"));
                 }
             });
@@ -367,7 +365,7 @@ impl Server {
             Ok(x) => x,
             Err(e) => return log("WARN", format!("connexion refusée ({from}) : {e:#}")),
         };
-        let mux = self.spawn_mux(ns, false, if local { From::Local } else { From::Remote });
+        let mux = self.spawn_mux(ns, false, local);
         if key != *self.key.lock() {
             return mux.close();
         }
@@ -413,10 +411,10 @@ impl Server {
         }
     }
 
-    async fn handle(self: Arc<Self>, mut s: MuxStream, from: From) -> Result<()> {
+    async fn handle(self: Arc<Self>, mut s: MuxStream, local: bool) -> Result<()> {
         let mut h: Head = serde_json::from_str(&read_line(&mut s).await?)?;
         let private = matches!(h.op.as_str(), "status" | "rotate" | "stop" | "decide");
-        if (private && from != From::Local) || (h.op == "rekey" && (from != From::Hub || !h.to.is_empty())) {
+        if private && !local {
             return refuse(&mut s, &h.op, "réservé au PC lui-même").await;
         }
         if !h.to.is_empty() && !h.to.eq_ignore_ascii_case(&self.name) {
@@ -475,15 +473,7 @@ impl Server {
                     version: VERSION.into(),
                 })
             }
-            "rotate" => json!({"code": self.rotate().await}),
-            "rekey" => {
-                let l = Link::decode(&h.cmd)?;
-                let mut c = Config::load().unwrap_or_else(|| self.cfg.clone());
-                c.join = l.encode();
-                c.save();
-                *self.hub.lock() = Some(l);
-                json!({})
-            }
+            "rotate" => json!({"code": self.rotate()}),
             "decide" => {
                 self.decide(h.id, h.cmd == "yes");
                 json!({})
@@ -726,9 +716,17 @@ impl Server {
 
     async fn dav(self: Arc<Self>, h: Head, s: MuxStream) -> Result<()> {
         let dav = self.disks.get(h.share.unwrap_or(0)).context("disque inconnu")?.dav.clone();
-        let svc = hyper::service::service_fn(move |req| {
+        let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
             let dav = dav.clone();
-            async move { Ok::<_, std::convert::Infallible>(dav.handle(req).await) }
+            async move {
+                let to = req.headers().get("destination").map(|d| d.to_str().unwrap_or(":").trim_start_matches("http://pclink").to_string());
+                if cfg!(windows) && (sneaky(req.uri().path()) || to.is_some_and(|t| sneaky(&t))) {
+                    let mut r = hyper::Response::new(dav_server::body::Body::from("chemin refusé"));
+                    *r.status_mut() = hyper::StatusCode::FORBIDDEN;
+                    return Ok(r);
+                }
+                Ok::<_, std::convert::Infallible>(dav.handle(req).await)
+            }
         });
         let _ = hyper::server::conn::http1::Builder::new().serve_connection(hyper_util::rt::TokioIo::new(s), svc).await;
         Ok(())
@@ -983,8 +981,7 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
         "join" => {
             let link = Link::decode(&st.cfg.join)?;
-            *st.hub.lock() = Some(link);
-            tokio::spawn(join_loop(st.clone()));
+            tokio::spawn(join_loop(st.clone(), link));
         }
         _ => {
             // Cloudflare only ever sees this port, and only encrypted bytes go through it.
@@ -1026,14 +1023,13 @@ pub async fn run(cfg: Config) -> Result<()> {
 }
 
 /// Member of a group: stay connected to the main PC, which serves everything under its own code.
-async fn join_loop(st: Arc<Server>) {
+async fn join_loop(st: Arc<Server>, link: Link) {
     let mut wait = 1;
     loop {
-        let Some(link) = st.hub.lock().clone() else { return };
         st.state(None, "connexion au PC principal");
         match dial(&link, &Hello { node: true, name: st.name.clone() }).await {
             Ok((ns, route)) => {
-                let m = st.spawn_mux(ns, true, From::Hub);
+                let m = st.spawn_mux(ns, true, false);
                 st.state(None, format!("relié au groupe ({route})"));
                 wait = 1;
                 m.closed().await;
@@ -1071,3 +1067,21 @@ pub async fn status() -> Option<Status> {
     serde_json::from_value(local(Head { op: "status".into(), ..Default::default() }).await.ok()?).ok()
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn paths_stay_inside_the_share() {
+        let root = std::env::temp_dir().join(format!("pclink-within-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        assert_eq!(within(&root, "sub/a.txt").unwrap(), root.join("sub").join("a.txt"));
+        assert!(within(&root, "new/dir/a.txt").is_ok());
+        for bad in ["../x", "sub/../../x", r"..\x", "D:x", "sub/D:x", r"sub/D:\x", "a.txt:stream"] {
+            assert!(within(&root, bad).is_err(), "{bad}");
+        }
+        assert!(sneaky("/dav/..%5C..%5Cx") && sneaky("/dav/D%3Ax") && sneaky("/dav/%2e%2e/x"));
+        assert!(!sneaky("/dav/dossier%20%C3%A9/a..b.txt"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

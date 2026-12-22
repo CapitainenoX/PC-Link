@@ -81,8 +81,9 @@ PC B   pclink share D:\mc E:\backup --files --join CODE
 You    pclink connect CODE                         A's terminal + B's two disks
 ```
 
-B reaches A by itself, so it needs neither its own code nor a tunnel. Members follow when A changes
-its code. In the panel: *Accès* → *groupe d'un autre PC*. Separate codes work side by side too.
+B reaches A by itself, so it needs neither its own code nor a tunnel. When A changes
+its code, give the new one to B again (*Code du groupe*, or `--join`): it is never sent to members,
+because a stolen code is a reason to change it. In the panel: *Accès* → *groupe d'un autre PC*. Separate codes work side by side too.
 
 ## Security
 

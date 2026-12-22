@@ -26,6 +26,7 @@ enum Do {
     AddDisk,
     DropDisk(usize),
     Route,
+    Group,
     Start,
     Stop,
     // remote PCs
@@ -252,7 +253,7 @@ impl App {
                     if !s.code.is_empty() {
                         v.push(it("Copier le code", "", Do::CopyCode));
                         v.push(it(if self.show { "Cacher le code" } else { "Afficher le code" }, "", Do::ShowCode));
-                        v.push(it("Changer le code", "l'ancien est refusé tout de suite", Do::NewCode));
+                        v.push(it("Changer le code", "l'ancien est refusé, même pour les PC du groupe", Do::NewCode));
                     }
                 }
                 v.push(it(format!("{} Terminal", onoff(self.cfg.terminal)), "l'autre PC peut lancer des commandes ici", Do::ToggleTerm));
@@ -261,6 +262,9 @@ impl App {
                 }
                 v.push(it("[+] Ajouter un dossier ou un disque", "chacun devient un lecteur chez l'autre", Do::AddDisk));
                 v.push(it("Accès", self.route(), Do::Route));
+                if self.cfg.route == "join" {
+                    v.push(it("Code du groupe", if self.cfg.join.is_empty() { "à coller" } else { "à remplacer si le PC principal a changé le sien" }, Do::Group));
+                }
                 match (&self.s.server, self.changed()) {
                     (None, _) => v.push(it("Démarrer", "continue même si tu fermes cette fenêtre", Do::Start)),
                     (Some(_), true) => v.push(it("Appliquer les changements", "redémarre le partage", Do::Start)),
@@ -358,11 +362,13 @@ impl App {
             }
             Do::Start => {
                 if self.cfg.route == "join" && Link::decode(&self.cfg.join).is_err() {
-                    self.pop = Some(Pop::Input { title: "Rejoindre un groupe".into(), hint: "Colle le code du PC principal. Les deux PC seront ensuite accessibles avec ce seul code.".into(), input: Input::default(), act: Do::Start });
-                    return false;
+                    return self.act(Do::Group);
                 }
                 let c = self.cfg.clone();
                 self.job("démarrage du partage", async move { manage::start_server(c).await.map(|_| "Partage démarré. Tu peux fermer cette fenêtre".into()) });
+            }
+            Do::Group => {
+                self.pop = Some(Pop::Input { title: "Rejoindre un groupe".into(), hint: "Colle le code du PC principal. Les deux PC seront ensuite accessibles avec ce seul code.".into(), input: Input::default(), act: Do::Start });
             }
             Do::Stop => self.job("arrêt", async {
                 manage::stop_server().await;

@@ -128,6 +128,7 @@ pub fn open_explorer(letter: char) {
 #[cfg(windows)]
 pub fn setup() -> Result<()> {
     let script = r#"
+$exe='__EXE__'
 $p='HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters'
 Set-ItemProperty $p FileSizeLimitInBytes 0xFFFFFFFF -Type DWord
 Set-ItemProperty $p FileAttributesLimitInBytes 50000000 -Type DWord
@@ -135,13 +136,14 @@ Set-ItemProperty $p SendReceiveTimeoutInSec 600 -Type DWord
 Set-Service WebClient -StartupType Automatic
 Restart-Service WebClient -Force
 netsh advfirewall firewall delete rule name=PC-Link | Out-Null
-netsh advfirewall firewall add rule name=PC-Link dir=in action=allow program="__EXE__" enable=yes | Out-Null
+netsh advfirewall firewall add rule name=PC-Link dir=in action=allow "program=$exe" enable=yes | Out-Null
 "#;
-    let tmp = std::env::temp_dir().join("pclink-setup.ps1");
-    std::fs::write(&tmp, script.replace("__EXE__", &std::env::current_exe()?.to_string_lossy()))?;
-    let arg = format!("-NoProfile -ExecutionPolicy Bypass -File \"{}\"", tmp.display());
-    let st = quiet(Command::new("powershell.exe").args(["-NoProfile", "-Command", &format!("Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '{arg}'")]))
-        .status()?;
+    // Handed over inline: a script file could be swapped by another program before it runs as admin.
+    use base64::Engine;
+    let exe = std::env::current_exe()?.to_string_lossy().replace('\'', "''");
+    let utf16: Vec<u8> = script.replace("__EXE__", &exe).encode_utf16().flat_map(|c| c.to_le_bytes()).collect();
+    let arg = format!("-NoProfile -EncodedCommand {}", base64::engine::general_purpose::STANDARD.encode(utf16));
+    let st = quiet(Command::new("powershell.exe").args(["-NoProfile", "-Command", &format!("Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '{arg}'")])).status()?;
     if !st.success() {
         bail!("élévation refusée");
     }
