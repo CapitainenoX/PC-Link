@@ -203,7 +203,19 @@ fn within(root: &Path, rel: &str) -> Result<PathBuf> {
     }
     // A link already in the folder may lead elsewhere: compare the real locations.
     let real = root.canonicalize()?;
-    let near = out.ancestors().find_map(|p| p.canonicalize().ok()).context("chemin introuvable")?;
+    let mut near = Err(anyhow!("chemin introuvable"));
+    for p in out.ancestors() {
+        match p.canonicalize() {
+            Ok(r) => {
+                near = Ok(r);
+                break;
+            }
+            // Something is there but leads nowhere we can read: a broken link could still be written through.
+            Err(_) if p.symlink_metadata().is_ok() => bail!("lien illisible"),
+            Err(_) => {}
+        }
+    }
+    let near = near?;
     if !near.starts_with(&real) {
         bail!("chemin hors du dossier partagé");
     }
@@ -220,7 +232,7 @@ struct Inside {
 
 impl Inside {
     fn check(&self, p: &DavPath) -> FsResult<()> {
-        within(&self.root, &p.as_rel_ospath().to_string_lossy()).map(|_| ()).map_err(|_| FsError::Forbidden)
+        within(&self.root, p.as_rel_ospath().to_str().ok_or(FsError::Forbidden)?).map(|_| ()).map_err(|_| FsError::Forbidden)
     }
 }
 
@@ -273,7 +285,9 @@ impl Server {
             if !path.is_dir() {
                 bail!("ce n'est pas un dossier : {s}");
             }
-            let fs = LocalFs::new(&path, false, cfg!(windows), false);
+            let fs = LocalFs::new(&path, false, cfg!(windows) && cfg.terminal, false);
+            // (Files only: the library's own case matching stays off, because it could open another
+            // name than the one checked. Windows ignores case by itself.)
             // With files only, nothing may lead out of the folder. (With the terminal shared too, a
             // command could go there anyway, and the owner's own links are useful.)
             let dav = DavHandler::builder();
@@ -1162,10 +1176,17 @@ mod tests {
             }
         };
         assert_eq!(send("GET", "/dav/sub/ok.txt", "").await, (200, "fine".into()));
-        for uri in ["/dav/sub/link/secret.txt", "/%64av/sub/link/secret.txt", "//dav/sub/link/secret.txt", "/./dav/sub/link/secret.txt", "/dav/x/../sub/link/secret.txt"] {
+        for uri in ["/dav/sub/link/secret.txt", "/%64av/sub/link/secret.txt", "//dav/sub/link/secret.txt", "/./dav/sub/link/secret.txt", "/dav/x/../sub/link/secret.txt", "/dav/sub/lin%E2%84%AA/secret.txt", "/dav/SUB/LINK/secret.txt"] {
             let (code, body) = send("GET", uri, "").await;
             assert!(code >= 400 && !body.contains("SECRET"), "{uri}: {code}");
         }
+        assert_eq!(send("GET", "/dav/SUB/OK.TXT", "").await.1, "fine");
+        let (gone, dead) = (t.join("gone"), root.join("dead"));
+        std::fs::create_dir_all(&gone).unwrap();
+        std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&dead).arg(&gone).output().unwrap();
+        std::fs::remove_dir(&gone).unwrap();
+        assert!(send("MKCOL", "/dav/dead", "").await.0 >= 400 && send("PUT", "/dav/dead/x", "").await.0 >= 400 && !gone.exists());
+        let _ = std::process::Command::new("cmd").args(["/c", "rd"]).arg(&dead).output();
         assert!(send("PUT", "/dav/sub/link/new.txt", "").await.0 >= 400);
         send("COPY", "/dav/sub", "http://pclink/dav/copy").await;
         assert!(root.join("copy/ok.txt").exists() && !root.join("copy/link/secret.txt").exists(), "a recursive copy must not pull files from outside");
