@@ -28,6 +28,10 @@ pub fn spawn_background(args: &[&str]) -> Result<()> {
 
 /// Start (or restart) sharing in the background with this configuration.
 pub async fn start_server(mut cfg: Config) -> Result<Status> {
+    // Accesses are managed by the server itself: never put back an older list.
+    if let Some(c) = Config::load() {
+        cfg.accesses = c.accesses;
+    }
     server::Server::new(cfg.clone())?; // refuses bad folders before stopping anything
     halt("restart").await;
     if !matches!(cfg.route.as_str(), "cloudflare" | "internet") {

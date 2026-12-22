@@ -33,10 +33,50 @@ pub struct Config {
     pub active: bool,
     /// Folder → most gigabytes others may add to it.
     pub limits: BTreeMap<String, f64>,
+    /// The main code may also change PC-Link's settings from afar.
+    pub admin: bool,
+    /// Other codes, each with its own rights.
+    pub accesses: Vec<Access>,
+}
+
+/// One more way into this PC: its own code, folders and rights.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Access {
+    pub id: String,
+    pub name: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    pub shares: Vec<String>,
+    pub limits: BTreeMap<String, f64>,
+    pub terminal: bool,
+    pub admin: bool,
+    pub paused: bool,
+}
+
+impl Access {
+    pub fn level(&self) -> &'static str {
+        match (self.admin, self.terminal, self.shares.is_empty()) {
+            (true, _, _) => "gestion complète",
+            (_, true, false) => "fichiers + terminal",
+            (_, true, true) => "terminal",
+            _ => "fichiers",
+        }
+    }
+    pub fn set_limit(&mut self, dir: &str, gb: f64) {
+        if gb > 0.0 { self.limits.insert(dir.into(), gb) } else { self.limits.remove(dir) };
+    }
+    fn limit(&self, dir: &str) -> u64 {
+        (self.limits.get(dir).copied().unwrap_or(0.0) * (1u64 << 30) as f64) as u64
+    }
+    fn key(&self) -> Option<[u8; 32]> {
+        let v: Vec<u8> = (0..self.key.len() / 2).filter_map(|i| u8::from_str_radix(self.key.get(i * 2..i * 2 + 2)?, 16).ok()).collect();
+        v.try_into().ok()
+    }
 }
 impl Default for Config {
     fn default() -> Self {
-        Config { shares: vec![], terminal: true, route: "internet".into(), join: String::new(), shell: vec![], active: false, limits: Default::default() }
+        Config { shares: vec![], terminal: true, route: "internet".into(), join: String::new(), shell: vec![], active: false, limits: Default::default(), admin: false, accesses: vec![] }
     }
 }
 impl Config {
@@ -49,8 +89,9 @@ impl Config {
     pub fn set_limit(&mut self, dir: &str, gb: f64) {
         if gb > 0.0 { self.limits.insert(dir.into(), gb) } else { self.limits.remove(dir) };
     }
-    pub fn limit(&self, dir: &str) -> u64 {
-        (self.limits.get(dir).copied().unwrap_or(0.0) * (1u64 << 30) as f64) as u64
+    /// The rights of the main code.
+    pub fn main(&self) -> Access {
+        Access { shares: self.shares.clone(), limits: self.limits.clone(), terminal: self.terminal, admin: self.admin, ..Default::default() }
     }
     pub fn roles(&self) -> &'static str {
         Pc { shares: self.shares.iter().map(|_| Share::default()).collect(), terminal: self.terminal, ..Default::default() }.roles()
@@ -83,19 +124,52 @@ struct Pending {
     reply: oneshot::Sender<bool>,
 }
 
-pub struct Server {
-    pub cfg: Config,
-    name: String,
-    key: Mutex<[u8; 32]>,
+/// An access ready to serve.
+struct Door {
+    a: Access,
+    key: [u8; 32],
     disks: Vec<Disk>,
+}
+
+impl Door {
+    fn open(a: Access, key: [u8; 32]) -> Result<Arc<Door>> {
+        let mut disks: Vec<Disk> = vec![];
+        for s in &a.shares {
+            let path = PathBuf::from(strip_verbatim(&Path::new(s).canonicalize().with_context(|| format!("dossier introuvable : {s}"))?));
+            if !path.is_dir() {
+                bail!("ce n'est pas un dossier : {s}");
+            }
+            let fs = LocalFs::new(&path, false, cfg!(windows) && a.terminal, false);
+            // (Files only: the library's own case matching stays off, because it could open another
+            // name than the one checked. Windows ignores case by itself.)
+            // With files only, nothing may lead out of the folder. (With the terminal shared too, a
+            // command could go there anyway, and the owner's own links are useful.)
+            let quota = Quota::new(&path, &a.id, a.limit(s));
+            let dav = DavHandler::builder().filesystem(Box::new(Guarded { root: path.clone(), fs, strict: !a.terminal, quota: quota.clone() }));
+            let dav = dav.locksystem(FakeLs::new()).strip_prefix("/dav").build_handler();
+            disks.push(Disk { name: disk_name(&path, &disks), path, quota, dav });
+        }
+        if disks.is_empty() && !a.terminal && !a.admin {
+            bail!("rien à partager : choisis au moins un dossier ou le terminal");
+        }
+        Ok(Arc::new(Door { a, key, disks }))
+    }
+}
+
+pub struct Server {
+    pub cfg: Mutex<Config>,
+    name: String,
+    /// Every way in; the first one is the main code.
+    doors: Mutex<Vec<Arc<Door>>>,
     shell: Vec<String>,
     /// Public address once known, and what is happening meanwhile.
     pub base: watch::Sender<(Option<String>, String)>,
-    muxes: Mutex<Vec<(String, Mux)>>,
+    /// (who, access used, connection)
+    muxes: Mutex<Vec<(String, String, Mux)>>,
     nodes: Mutex<BTreeMap<String, Node>>,
     terms: Mutex<BTreeMap<u64, Arc<Session>>>,
     /// Consoles already open on this PC, refreshed at most every 1.5 s.
-    windows: Mutex<Option<(Instant, Vec<(u32, String)>)>>,
+    windows: Mutex<BTreeMap<String, (Instant, Vec<(u32, String)>)>>,
     pending: Mutex<Vec<Pending>>,
     panel_seen: Mutex<Option<Instant>>,
     next: AtomicU64,
@@ -330,31 +404,19 @@ fn disk_name(p: &Path, used: &[Disk]) -> String {
 
 impl Server {
     pub fn new(cfg: Config) -> Result<Arc<Server>> {
-        let mut disks: Vec<Disk> = vec![];
-        for s in &cfg.shares {
-            let path = PathBuf::from(strip_verbatim(&Path::new(s).canonicalize().with_context(|| format!("dossier introuvable : {s}"))?));
-            if !path.is_dir() {
-                bail!("ce n'est pas un dossier : {s}");
+        let mut doors = vec![Door::open(cfg.main(), load_key())?];
+        for a in cfg.accesses.iter().filter(|a| !a.paused) {
+            // One bad folder (unplugged disk) must not close the PC to everybody else.
+            match a.key().context("clé illisible").and_then(|k| Door::open(a.clone(), k)) {
+                Ok(d) => doors.push(d),
+                Err(e) => log("WARN", format!("accès « {} » ignoré : {e:#}", a.name)),
             }
-            let fs = LocalFs::new(&path, false, cfg!(windows) && cfg.terminal, false);
-            // (Files only: the library's own case matching stays off, because it could open another
-            // name than the one checked. Windows ignores case by itself.)
-            // With files only, nothing may lead out of the folder. (With the terminal shared too, a
-            // command could go there anyway, and the owner's own links are useful.)
-            let quota = Quota::new(&path, cfg.limit(s));
-            let dav = DavHandler::builder().filesystem(Box::new(Guarded { root: path.clone(), fs, strict: !cfg.terminal, quota: quota.clone() }));
-            let dav = dav.locksystem(FakeLs::new()).strip_prefix("/dav").build_handler();
-            disks.push(Disk { name: disk_name(&path, &disks), path, quota, dav });
-        }
-        if disks.is_empty() && !cfg.terminal {
-            bail!("rien à partager : choisis au moins un dossier ou le terminal");
         }
         Ok(Arc::new(Server {
             name: host_name(),
-            key: Mutex::new(load_key()),
             shell: if cfg.shell.is_empty() { default_shell() } else { cfg.shell.clone() },
-            cfg,
-            disks,
+            cfg: Mutex::new(cfg),
+            doors: Mutex::new(doors),
             base: watch::channel((None, "démarrage".to_string())).0,
             muxes: Default::default(),
             nodes: Default::default(),
@@ -371,8 +433,136 @@ impl Server {
         }))
     }
 
+    fn main(&self) -> Arc<Door> {
+        self.doors.lock()[0].clone()
+    }
+
+    fn code_of(&self, key: &[u8; 32]) -> Option<String> {
+        self.base.borrow().0.clone().map(|base| Link { base, key: *key }.encode())
+    }
     pub fn code(&self) -> Option<String> {
-        self.base.borrow().0.clone().map(|base| Link { base, key: *self.key.lock() }.encode())
+        self.code_of(&self.main().key)
+    }
+
+    /// Cut every connection made with this access.
+    fn cut(&self, id: &str) {
+        self.muxes.lock().retain(|(_, a, m)| {
+            if a == id {
+                m.close();
+            }
+            a != id
+        });
+    }
+
+    /// Put `d` in place of the door with the same id (or add it) and save the configuration.
+    fn install(&self, d: Arc<Door>, change: impl FnOnce(&mut Config)) {
+        let id = d.a.id.clone();
+        {
+            let mut v = self.doors.lock();
+            match v.iter().position(|x| x.a.id == id) {
+                Some(i) => v[i] = d,
+                None => v.push(d),
+            }
+        }
+        let mut c = self.cfg.lock();
+        change(&mut c);
+        c.save();
+        drop(c);
+        self.cut(&id); // whoever is connected comes back at once, with the new rights
+    }
+
+    /// Create, change, renew or delete an access. `me` = the access of whoever asks from afar.
+    fn access(&self, order: &str, me: Option<&str>) -> Result<serde_json::Value> {
+        #[derive(Deserialize)]
+        struct Order {
+            #[serde(rename = "do")]
+            what: String,
+            access: Access,
+        }
+        let Order { what, access: mut a } = serde_json::from_str(order).context("demande illisible")?;
+        a.name = a.name.chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_string();
+        let old = self.cfg.lock().accesses.iter().find(|x| x.id == a.id).cloned();
+        if me == Some(a.id.as_str()) && (what != "save" || a.paused || !a.admin) {
+            bail!("c'est l'accès que tu utilises en ce moment : tu te couperais du PC");
+        }
+        match what.as_str() {
+            "save" => {
+                if a.name.is_empty() {
+                    bail!("donne un nom à cet accès");
+                }
+                match &old {
+                    Some(o) => a.key = o.key.clone(),
+                    None if a.id.is_empty() => (a.id, a.key) = (hex(&random::<4>()), hex(&random::<32>())),
+                    None => bail!("cet accès n'existe plus"),
+                }
+                let key = a.key().context("clé illisible")?;
+                let d = Door::open(a.clone(), key)?;
+                let keep = a.clone();
+                let change = move |c: &mut Config| match c.accesses.iter_mut().find(|x| x.id == keep.id) {
+                    Some(x) => *x = keep,
+                    None => c.accesses.push(keep),
+                };
+                if a.paused {
+                    self.doors.lock().retain(|x| x.a.id != a.id);
+                    let mut c = self.cfg.lock();
+                    change(&mut c);
+                    c.save();
+                    drop(c);
+                    self.cut(&a.id);
+                } else {
+                    self.install(d, change);
+                }
+                log("OK", format!("accès « {} » : {}{}", a.name, a.level(), if a.paused { ", en pause" } else { "" }));
+                Ok(json!({ "id": a.id, "code": self.code_of(&key) }))
+            }
+            "rotate" => {
+                let mut o = old.context("cet accès n'existe plus")?;
+                let key = random();
+                o.key = hex(&key);
+                let k2 = o.key.clone();
+                let id = o.id.clone();
+                let change = move |c: &mut Config| c.accesses.iter_mut().filter(|x| x.id == id).for_each(|x| x.key = k2.clone());
+                if o.paused {
+                    let mut c = self.cfg.lock();
+                    change(&mut c);
+                    c.save();
+                } else {
+                    self.install(Door::open(o.clone(), key)?, change);
+                }
+                log("WARN", format!("accès « {} » : nouveau code, l'ancien est refusé", o.name));
+                Ok(json!({ "code": self.code_of(&key) }))
+            }
+            "delete" => {
+                let o = old.context("cet accès n'existe plus")?;
+                self.doors.lock().retain(|x| x.a.id != o.id);
+                let mut c = self.cfg.lock();
+                c.accesses.retain(|x| x.id != o.id);
+                c.save();
+                drop(c);
+                self.cut(&o.id);
+                log("WARN", format!("accès « {} » supprimé, connexions coupées", o.name));
+                Ok(json!({}))
+            }
+            _ => bail!("demande inconnue"),
+        }
+    }
+
+    /// New settings for the main code. Applied at once: no restart, open terminals stay.
+    fn configure(&self, order: &str, me: Option<&str>) -> Result<serde_json::Value> {
+        let new: Config = serde_json::from_str(order).context("demande illisible")?;
+        let now = self.cfg.lock().clone();
+        if me.is_some() && (new.route != now.route || (!new.join.is_empty() && new.join != now.join)) {
+            bail!("la façon de se connecter se change sur le PC lui-même : à distance, tu risquerais de le perdre");
+        }
+        if me == Some("") && !new.admin {
+            bail!("c'est l'accès que tu utilises en ce moment : tu ne peux pas lui retirer la gestion");
+        }
+        let d = Door::open(new.main(), self.main().key)?;
+        self.install(d, |c| {
+            (c.shares, c.limits, c.terminal, c.admin) = (new.shares, new.limits, new.terminal, new.admin);
+        });
+        log("OK", format!("réglages du partage changés : {}", self.cfg.lock().roles()));
+        Ok(json!({}))
     }
 
     fn state(&self, base: Option<String>, msg: impl Into<String>) {
@@ -385,16 +575,16 @@ impl Server {
     /// all they ever proved, and a leaked one is the very reason to change it.
     fn rotate(&self) -> Option<String> {
         let k = random();
-        *self.key.lock() = k;
         let _ = write_private(&state_dir().join("server.key"), hex(&k));
-        for (_, m) in self.muxes.lock().drain(..) {
-            m.close();
+        if let Ok(d) = Door::open(self.main().a.clone(), k) {
+            self.doors.lock()[0] = d;
         }
+        self.cut("");
         log("WARN", "nouveau code : l'ancien est refusé, connexions coupées");
         self.code()
     }
 
-    fn pc(&self) -> Pc {
+    fn pc(&self, d: &Door) -> Pc {
         let (cpu, mem_used, mem_total) = self.load.lock().read();
         static OS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
         Pc {
@@ -404,39 +594,42 @@ impl Server {
             cpu,
             mem_used,
             mem_total,
-            shares: self
+            shares: d
                 .disks
                 .iter()
                 .map(|d| {
                     Share { name: d.name.clone(), path: d.path.to_string_lossy().into(), free: d.quota.room(), total: d.quota.space().1, limit: d.quota.limit, used: d.quota.used() }
                 })
                 .collect(),
-            terminal: self.cfg.terminal,
-            terms: self.term_list(),
+            terminal: d.a.terminal,
+            terms: self.term_list(d),
+            admin: d.a.admin,
+            access: d.a.name.clone(),
             base: self.base.borrow().0.clone().filter(|b| b.starts_with("iroh:")).unwrap_or_default(),
         }
     }
 
-    fn windows(&self) -> Vec<(u32, String)> {
+    /// Consoles open in the folders of this access.
+    fn windows(&self, d: &Door) -> Vec<(u32, String)> {
         let mut w = self.windows.lock();
-        match &*w {
+        match w.get(&d.a.id) {
             Some((t, v)) if t.elapsed() < Duration::from_millis(1500) => v.clone(),
             _ => {
-                let v = crate::console::list(&self.disks.iter().map(|d| d.path.clone()).collect::<Vec<_>>());
-                *w = Some((Instant::now(), v.clone()));
+                let v = crate::console::list(&d.disks.iter().map(|d| d.path.clone()).collect::<Vec<_>>());
+                w.insert(d.a.id.clone(), (Instant::now(), v.clone()));
                 v
             }
         }
     }
 
     /// Our terminals, then every other console window open on this PC.
-    fn term_list(&self) -> Vec<Term> {
-        if !self.cfg.terminal {
+    fn term_list(&self, d: &Door) -> Vec<Term> {
+        if !d.a.terminal {
             return vec![];
         }
         let live = self.terms.lock().clone();
         let mut v: Vec<Term> = live.values().filter(|t| !t.foreign).map(|t| t.info()).collect();
-        for (pid, title) in self.windows() {
+        for (pid, title) in self.windows(d) {
             let id = crate::console::BASE + pid as u64;
             v.push(Term { id, title, viewers: live.get(&id).map_or(0, |t| t.info().viewers), age: 0, foreign: true });
         }
@@ -444,8 +637,8 @@ impl Server {
     }
 
     /// Folder for a command: absolute path, `share` + relative path, or the first shared folder.
-    fn dir(&self, h: &Head) -> PathBuf {
-        let root = h.share.and_then(|i| self.disks.get(i)).or(self.disks.first()).map(|d| d.path.clone());
+    fn dir(&self, d: &Door, h: &Head) -> PathBuf {
+        let root = h.share.and_then(|i| d.disks.get(i)).or(d.disks.first()).map(|d| d.path.clone());
         let root = root.or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from)).unwrap_or_else(|| ".".into());
         let p = root.join(h.cwd.replace('/', std::path::MAIN_SEPARATOR_STR));
         if p.is_dir() { p } else { root }
@@ -453,19 +646,19 @@ impl Server {
 
     /// File for `get`/`put`. With the terminal shared any path is fair game (a command could reach
     /// it anyway); with files only, it must stay inside a shared folder.
-    fn file(&self, h: &Head) -> Result<PathBuf> {
-        if self.cfg.terminal {
-            return Ok(self.dir(&Head { cwd: String::new(), ..h.clone() }).join(&h.cwd));
+    fn file(&self, d: &Door, h: &Head) -> Result<PathBuf> {
+        if d.a.terminal {
+            return Ok(self.dir(d, &Head { cwd: String::new(), ..h.clone() }).join(&h.cwd));
         }
-        within(&self.disks.get(h.share.unwrap_or(0)).context("aucun dossier partagé")?.path, &h.cwd)
+        within(&d.disks.get(h.share.unwrap_or(0)).context("aucun dossier partagé")?.path, &h.cwd)
     }
 
-    fn spawn_mux(self: &Arc<Self>, ns: NoiseStream, client: bool, local: bool) -> Mux {
+    fn spawn_mux(self: &Arc<Self>, ns: NoiseStream, client: bool, local: bool, door: Arc<Door>) -> Mux {
         let st = self.clone();
         Mux::new(ns, client, move |s| {
-            let st = st.clone();
+            let (st, door) = (st.clone(), door.clone());
             tokio::spawn(async move {
-                if let Err(e) = st.handle(s, local).await {
+                if let Err(e) = st.handle(s, local, door).await {
                     log("WARN", format!("{e:#}"));
                 }
             });
@@ -473,24 +666,36 @@ impl Server {
     }
 
     async fn welcome(self: Arc<Self>, wire: Wire, from: String, local: bool) {
-        let key = *self.key.lock();
-        let (ns, hello) = match handshake_server(wire, &key).await {
+        let doors = self.doors.lock().clone();
+        let keys: Vec<[u8; 32]> = doors.iter().map(|d| d.key).collect();
+        let (ns, hello, i) = match handshake_server(wire, &keys).await {
             Ok(x) => x,
             Err(e) if e.to_string() == "fermé" || e.to_string().contains("without closing handshake") => return, // our own reachability check
             Err(e) => return log("WARN", format!("connexion refusée ({from}) : {e:#}")),
         };
-        let mux = self.spawn_mux(ns, false, local);
-        if key != *self.key.lock() {
+        let door = doors[i].clone();
+        let id = door.a.id.clone();
+        // Only the owner's own program holds the main key and calls from this very PC.
+        let local = local && i == 0 && !hello.node;
+        let mux = self.spawn_mux(ns, false, local, door.clone());
+        let who: String = hello.name.chars().filter(|c| !c.is_control()).take(40).collect();
+        if !local {
+            self.muxes.lock().push((who.clone(), id.clone(), mux.clone()));
+        }
+        // Changed or removed while it was connecting (checked after it can be cut).
+        if !self.doors.lock().iter().any(|d| Arc::ptr_eq(d, &door)) {
             return mux.close();
         }
-        if local && !hello.node {
+        if local {
             return mux.closed().await; // the panel or the CLI of this very PC
         }
-        let who: String = hello.name.chars().filter(|c| !c.is_control()).take(40).collect();
-        self.muxes.lock().push((who.clone(), mux.clone()));
-        log("OK", format!("{who} connecté ({from})"));
+        if hello.node && !id.is_empty() {
+            log("WARN", format!("{who} voulait rejoindre le groupe avec un accès secondaire : refusé"));
+            return mux.close();
+        }
+        log("OK", format!("{who} connecté ({from}){}", if id.is_empty() { String::new() } else { format!(", accès « {} »", door.a.name) }));
         if hello.node { self.node(&who, mux.clone()).await } else { mux.closed().await }
-        self.muxes.lock().retain(|(_, m)| !m.is_dead());
+        self.muxes.lock().retain(|(_, _, m)| !m.is_dead());
         log("INFO", format!("{who} déconnecté"));
     }
 
@@ -525,11 +730,22 @@ impl Server {
         }
     }
 
-    async fn handle(self: Arc<Self>, mut s: MuxStream, local: bool) -> Result<()> {
+    async fn handle(self: Arc<Self>, mut s: MuxStream, local: bool, door: Arc<Door>) -> Result<()> {
         let mut h: Head = serde_json::from_str(&read_line(&mut s).await?)?;
-        let private = matches!(h.op.as_str(), "status" | "rotate" | "stop" | "decide");
-        if private && !local {
-            return refuse(&mut s, &h.op, "réservé au PC lui-même").await;
+        let me = (!local).then_some(door.a.id.as_str());
+        let allowed = match h.op.as_str() {
+            "stop" | "decide" => local,
+            "status" | "rotate" | "access" | "configure" => local || door.a.admin,
+            "update" => local || door.a.admin || door.a.terminal,
+            _ => true,
+        };
+        if !allowed {
+            return refuse(&mut s, &h.op, "ton code ne donne pas ce droit sur ce PC").await;
+        }
+        // Other PCs of the group belong to the main code (and to those who manage this PC).
+        let group = door.a.id.is_empty() || door.a.admin;
+        if !group && !h.to.is_empty() && !h.to.eq_ignore_ascii_case(&self.name) {
+            return refuse(&mut s, &h.op, "ton code ne donne accès qu'à ce PC").await;
         }
         if !h.to.is_empty() && !h.to.eq_ignore_ascii_case(&self.name) {
             let mux = self.nodes.lock().iter().find(|(n, _)| n.eq_ignore_ascii_case(&h.to)).map(|(_, n)| n.mux.clone());
@@ -540,26 +756,26 @@ impl Server {
             return Ok(());
         }
         let term_op = matches!(h.op.as_str(), "exec" | "pty" | "kill");
-        if term_op && !self.cfg.terminal {
+        if term_op && !door.a.terminal {
             return refuse(&mut s, &h.op, "ce PC ne partage pas son terminal").await;
         }
-        if h.op == "dav" && self.disks.is_empty() {
+        if h.op == "dav" && door.disks.is_empty() {
             bail!("aucun disque partagé");
         }
         let answer = match h.op.as_str() {
-            "exec" => return self.exec(h, s).await,
-            "pty" => return self.pty(h, s).await,
-            "dav" => return self.dav(h, s).await,
-            "get" => return self.get(h, s).await,
-            "put" => return self.put(h, s).await,
+            "exec" => return self.exec(door, h, s).await,
+            "pty" => return self.pty(door, h, s).await,
+            "dav" => return self.dav(door, h, s).await,
+            "get" => return self.get(door, h, s).await,
+            "put" => return self.put(door, h, s).await,
             "pc" => {
                 let st = self.clone();
-                serde_json::to_value(tokio::task::spawn_blocking(move || st.pc()).await?)?
+                serde_json::to_value(tokio::task::spawn_blocking(move || st.pc(&door)).await?)?
             }
             "pcs" => {
                 let st = self.clone();
-                let mut v = vec![tokio::task::spawn_blocking(move || st.pc()).await?];
-                v.extend(self.nodes.lock().values().map(|n| n.pc.clone()));
+                let mut v = vec![tokio::task::spawn_blocking(move || st.pc(&door)).await?];
+                v.extend(self.nodes.lock().values().map(|n| n.pc.clone()).filter(|_| group));
                 json!(v)
             }
             "kill" => {
@@ -573,17 +789,35 @@ impl Server {
                 }
             }
             "status" => {
-                *self.panel_seen.lock() = Some(Instant::now());
+                if local {
+                    *self.panel_seen.lock() = Some(Instant::now());
+                }
                 let (base, msg) = self.base.borrow().clone();
                 json!(Status {
                     code: self.code().unwrap_or_default(),
-                    online: base.is_some() || (self.cfg.route == "join" && msg.starts_with("relié")),
+                    online: base.is_some() || (self.cfg.lock().route == "join" && msg.starts_with("relié")),
                     message: msg,
-                    cfg: self.cfg.clone(),
+                    cfg: {
+                        let mut c = self.cfg.lock().clone();
+                        c.accesses.clear();
+                        if !local {
+                            c.join.clear();
+                        }
+                        c
+                    },
+                    accesses: {
+                        let live = self.muxes.lock().iter().map(|(_, a, _)| a.clone()).collect::<Vec<_>>();
+                        self.cfg.lock().accesses.iter().map(|a| AccessInfo {
+                            code: a.key().and_then(|k| self.code_of(&k)).unwrap_or_default(),
+                            connected: live.iter().filter(|x| **x == a.id).count(),
+                            access: Access { key: String::new(), ..a.clone() },
+                        }).collect()
+                    },
+                    me: door.a.id.clone(),
                     started: self.started,
-                    clients: self.muxes.lock().iter().filter(|(_, m)| !m.is_dead()).map(|(n, _)| n.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
-                    pcs: std::iter::once(self.pc()).chain(self.nodes.lock().values().map(|n| n.pc.clone())).collect(),
-                    pending: self.pending.lock().iter().map(|p| Ask { id: p.id, name: p.name.clone(), number: p.number.clone() }).collect(),
+                    clients: self.muxes.lock().iter().filter(|(_, _, m)| !m.is_dead()).map(|(n, _, _)| n.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
+                    pcs: std::iter::once(self.pc(&self.main())).chain(self.nodes.lock().values().map(|n| n.pc.clone())).collect(),
+                    pending: if !local { vec![] } else { self.pending.lock().iter().map(|p| Ask { id: p.id, name: p.name.clone(), number: p.number.clone() }).collect() },
                     version: VERSION.into(),
                     rx: RX.load(Relaxed),
                     tx: TX.load(Relaxed),
@@ -612,7 +846,10 @@ impl Server {
                     }
                 }
             }
+            "rotate" if me == Some("") => json!({"err": "c'est l'accès que tu utilises en ce moment : change ce code sur le PC lui-même"}),
             "rotate" => json!({"code": self.rotate()}),
+            "access" => self.access(&h.cmd, me).unwrap_or_else(|e| json!({ "err": format!("{e:#}") })),
+            "configure" => self.configure(&h.cmd, me).unwrap_or_else(|e| json!({ "err": format!("{e:#}") })),
             "decide" => {
                 self.decide(h.id, h.cmd == "yes");
                 json!({})
@@ -639,7 +876,7 @@ impl Server {
     }
 
     async fn pair(self: Arc<Self>, name: String, number: String) -> Result<String> {
-        if self.cfg.route == "join" {
+        if self.cfg.lock().route == "join" {
             bail!("ce PC fait partie d'un groupe : demande le code au PC principal");
         }
         let (tx, rx) = oneshot::channel();
@@ -678,7 +915,7 @@ impl Server {
 
     // -------------------------------------------------------------- terminals
 
-    async fn pty(self: Arc<Self>, h: Head, mut s: MuxStream) -> Result<()> {
+    async fn pty(self: Arc<Self>, d: Arc<Door>, h: Head, mut s: MuxStream) -> Result<()> {
         let sess = if h.id > 0 {
             let known = self.terms.lock().get(&h.id).filter(|t| !t.done()).cloned();
             match known {
@@ -688,7 +925,7 @@ impl Server {
                     let st = self.clone();
                     tokio::task::spawn_blocking(move || {
                         // Only a console from the list: never attach to an arbitrary process.
-                        let (_, title) = st.windows().into_iter().find(|w| w.0 == pid).context("ce terminal n'existe plus")?;
+                        let (_, title) = st.windows(&d).into_iter().find(|w| w.0 == pid).context("ce terminal n'existe plus")?;
                         let (st2, id) = (st.clone(), h.id);
                         let t = Session::attach(pid, title, move || {
                             // Someone may already look again through a fresh session: leave that one.
@@ -710,7 +947,7 @@ impl Server {
                 "cmd" if cfg!(windows) => vec!["cmd.exe".to_string()],
                 _ => self.shell.clone(),
             };
-            let (st, dir) = (self.clone(), self.dir(&h));
+            let (st, dir) = (self.clone(), self.dir(&d, &h));
             tokio::task::spawn_blocking(move || {
                 let st2 = st.clone();
                 let t = Session::start(id, &argv, &dir, h.cols, h.rows, move || {
@@ -743,13 +980,13 @@ impl Server {
 
     /// PowerShell takes about a second to start: keep some ready, already initialised.
     pub fn keep_warm(self: &Arc<Self>) {
-        if !cfg!(windows) || !self.cfg.terminal {
+        if !cfg!(windows) {
             return;
         }
         let st = self.clone();
         tokio::spawn(async move {
             loop {
-                {
+                if st.doors.lock().iter().any(|d| d.a.terminal) {
                     let mut w = st.warm.lock().await;
                     // Old ones miss environment changes (a freshly installed tool in PATH).
                     w.retain_mut(|(t, c)| t.elapsed() < Duration::from_secs(600) && matches!(c.try_wait(), Ok(None)));
@@ -778,9 +1015,9 @@ impl Server {
         warm_ps()
     }
 
-    async fn exec(self: Arc<Self>, h: Head, s: MuxStream) -> Result<()> {
+    async fn exec(self: Arc<Self>, d: Arc<Door>, h: Head, s: MuxStream) -> Result<()> {
         let t0 = Instant::now();
-        let dir = self.dir(&h);
+        let dir = self.dir(&d, &h);
         let ps = cfg!(windows) && h.shell != "cmd";
         let child = if ps {
             self.take_ps().await
@@ -857,8 +1094,8 @@ impl Server {
 
     // -------------------------------------------------------------- files
 
-    async fn dav(self: Arc<Self>, h: Head, s: MuxStream) -> Result<()> {
-        let dav = self.disks.get(h.share.unwrap_or(0)).context("disque inconnu")?.dav.clone();
+    async fn dav(self: Arc<Self>, d: Arc<Door>, h: Head, s: MuxStream) -> Result<()> {
+        let dav = d.disks.get(h.share.unwrap_or(0)).context("disque inconnu")?.dav.clone();
         let svc = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
             let dav = dav.clone();
             async move {
@@ -875,9 +1112,9 @@ impl Server {
         Ok(())
     }
 
-    async fn get(self: Arc<Self>, h: Head, mut s: MuxStream) -> Result<()> {
+    async fn get(self: Arc<Self>, d: Arc<Door>, h: Head, mut s: MuxStream) -> Result<()> {
         let r = async {
-            let p = self.file(&h)?;
+            let p = self.file(&d, &h)?;
             let f = tokio::fs::File::open(&p).await.with_context(|| format!("{}", p.display()))?;
             let m = f.metadata().await?;
             if m.is_dir() {
@@ -905,14 +1142,14 @@ impl Server {
     }
 
     /// `id` = expected size. Written aside then renamed: an interrupted copy leaves the old file intact.
-    async fn put(self: Arc<Self>, h: Head, mut s: MuxStream) -> Result<()> {
+    async fn put(self: Arc<Self>, d: Arc<Door>, h: Head, mut s: MuxStream) -> Result<()> {
         let r = async {
-            let p = self.file(&h)?;
+            let p = self.file(&d, &h)?;
             let name = p.file_name().filter(|_| !p.is_dir()).with_context(|| format!("{} est un dossier : donne aussi un nom de fichier", p.display()))?.to_string_lossy().to_string();
             if let Some(d) = p.parent() {
                 tokio::fs::create_dir_all(d).await?;
             }
-            let quota = self.disks.iter().find(|d| p.starts_with(&d.path)).map(|d| d.quota.clone());
+            let quota = d.disks.iter().find(|d| p.starts_with(&d.path)).map(|d| d.quota.clone());
             let old = p.metadata().map_or(0, |m| m.len());
             if let Some(q) = quota.as_ref().filter(|q| !q.fits(h.id.saturating_sub(old))) {
                 bail!("{}", q.why());
@@ -957,6 +1194,9 @@ pub struct Status {
     pub online: bool,
     pub message: String,
     pub cfg: Config,
+    pub accesses: Vec<AccessInfo>,
+    /// Access used by whoever asked (empty = the main code).
+    pub me: String,
     pub started: u64,
     pub clients: Vec<String>,
     pub pcs: Vec<Pc>,
@@ -964,6 +1204,12 @@ pub struct Status {
     pub version: String,
     pub rx: u64,
     pub tx: u64,
+}
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AccessInfo {
+    pub access: Access,
+    pub code: String,
+    pub connected: usize,
 }
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Ask {
@@ -1098,7 +1344,7 @@ fn ask_dialog(_: &str, _: &str) -> Option<bool> {
 
 /// Run the server until it is stopped (Ctrl+C, or the panel).
 pub async fn run(cfg: Config) -> Result<()> {
-    let st = Server::new(cfg)?;
+    let st = Server::new(cfg.clone())?;
     // Raw encrypted connections: this PC's panel, and the local network.
     let mut lan = None;
     for p in [47811u16, 0] {
@@ -1110,7 +1356,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let lan = lan.context("réseau indisponible")?;
     let port = lan.local_addr()?.port();
     save_json("server.json", &Running { pid: std::process::id(), port });
-    log("INFO", format!("PC-Link {VERSION} démarre : {} ({})", st.cfg.roles(), st.cfg.shares.join(", ")));
+    log("INFO", format!("PC-Link {VERSION} démarre : {} ({})", cfg.roles(), cfg.shares.join(", ")));
 
     let s2 = st.clone();
     tokio::spawn(async move {
@@ -1134,17 +1380,17 @@ pub async fn run(cfg: Config) -> Result<()> {
         }
     });
     let s3 = st.clone();
-    tokio::spawn(crate::lan::responder(st.name.clone(), port, move || key_id(&s3.key.lock())));
+    tokio::spawn(crate::lan::responder(st.name.clone(), port, move |id| s3.doors.lock().iter().any(|d| key_id(&d.key) == id)));
     st.keep_warm();
 
     let mut tunnel = None;
-    match st.cfg.route.as_str() {
+    match cfg.route.as_str() {
         "lan" => {
             let ip = lan_ip().unwrap_or("127.0.0.1".into());
             st.state(Some(format!("tcp://{ip}:{port}")), "prêt sur le réseau local");
         }
         "join" => {
-            let link = Link::decode(&st.cfg.join)?;
+            let link = Link::decode(&cfg.join)?;
             tokio::spawn(join_loop(st.clone(), link));
         }
         "cloudflare" => tunnel = Some(cloudflare(&st).await?),
@@ -1203,7 +1449,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     if !st.restarting.load(Relaxed) {
         crate::tunnel::stop();
     }
-    for (_, m) in st.muxes.lock().drain(..) {
+    for (_, _, m) in st.muxes.lock().drain(..) {
         m.close();
     }
     for t in st.terms.lock().values() {
@@ -1253,7 +1499,7 @@ async fn join_loop(st: Arc<Server>, link: Link) {
         st.state(None, "connexion au PC principal");
         match dial(&link, &Hello { node: true, name: st.name.clone() }).await {
             Ok((ns, route)) => {
-                let m = st.spawn_mux(ns, true, false);
+                let m = st.spawn_mux(ns, true, false, st.main());
                 st.state(None, format!("relié au groupe ({})", route.label()));
                 wait = 1;
                 m.closed().await;
@@ -1322,7 +1568,7 @@ mod tests {
         let link = root.join("sub").join("link");
         assert!(std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&out).output().unwrap().status.success());
         let cfg = |terminal| Config { shares: vec![root.to_string_lossy().into()], terminal, ..Default::default() };
-        let dav = Server::new(cfg(false)).unwrap().disks[0].dav.clone();
+        let dav = Server::new(cfg(false)).unwrap().main().disks[0].dav.clone();
         let send = |m: &str, uri: &str, to: &str| {
             let r = hyper::Request::builder().method(m).uri(uri).header("host", "pclink");
             let r = if to.is_empty() { r } else { r.header("destination", to) };

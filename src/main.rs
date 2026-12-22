@@ -71,6 +71,11 @@ PARTAGER CE PC
   pclink code [--new] [--file]    afficher le code / le changer / le mettre dans un TXT (Bureau)
   pclink stop                     arrêter le partage
 
+PLUSIEURS CODES (chacun ses dossiers et ses droits ; --pc NOM pour un PC que tu gères)
+  pclink access                   liste
+  pclink access add NOM [DOSSIER...] [--terminal] [--admin] [--max GO]     affiche le code
+  pclink access code NOM [--new]  pclink access pause|resume|remove NOM
+
 PC-LINK
   pclink install | uninstall      pclink autostart on|off
   pclink update [PC]              met à jour ce PC, ou un PC connecté (son code ne change pas)
@@ -236,6 +241,7 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             let links = rt.block_on(agent::state()).links;
             if rest.iter().any(|a| a == "--settings") { println!("{}", ai::claude_settings(&ai::names(&links))) } else { println!("{}", ai::prompt(&links)) }
         }
+        "access" => return rt.block_on(access(&Opts::parse(rest, &VALUED, false)?)),
         "temp" => {
             let code = rest.first().context("usage : pclink temp CODE")?;
             Link::decode(code)?;
@@ -384,6 +390,59 @@ async fn connect(o: &Opts) -> Result<i32> {
         }
         tokio::time::sleep(Duration::from_millis(60)).await;
     }
+}
+
+/// Codes for other people, on this PC or (`--pc`) on one we manage.
+async fn access(o: &Opts) -> Result<i32> {
+    let pc = o.get("pc");
+    let send = async |op: &str, cmd: String| -> Result<serde_json::Value> {
+        let h = Head { op: op.into(), cmd, ..Default::default() };
+        if pc.is_empty() { server::local(h).await } else { transport::ask(agent::open(&pc, h).await?).await }
+    };
+    let s: server::Status = serde_json::from_value(send("status", String::new()).await?)?;
+    let (what, name) = (o.rest.first().map_or("list", |s| s.as_str()), o.rest.get(1).cloned().unwrap_or_default());
+    let find = || s.accesses.iter().find(|a| a.access.name.eq_ignore_ascii_case(&name)).with_context(|| format!("aucun accès « {name} »"));
+    let order = |what: &str, a: &server::Access| serde_json::json!({ "do": what, "access": a }).to_string();
+    match what {
+        "list" => {
+            println!("{:<20} {}", "(code principal)", s.cfg.main().level());
+            for a in &s.accesses {
+                println!("{:<20} {} : {}{}", a.access.name, a.access.level(), a.access.shares.join(", "), if a.access.paused { " (en pause)" } else { "" });
+            }
+        }
+        "add" => {
+            if name.is_empty() || s.accesses.iter().any(|a| a.access.name.eq_ignore_ascii_case(&name)) {
+                bail!("donne un nom qui n'est pas déjà pris : pclink access add NOM [DOSSIER...] [--terminal] [--admin] [--max GO]");
+            }
+            let mut a = server::Access { name, terminal: o.has("terminal") || o.has("admin"), admin: o.has("admin"), shares: o.rest[2..].to_vec(), ..Default::default() };
+            if pc.is_empty() {
+                for d in a.shares.iter_mut() {
+                    *d = server::strip_verbatim(&std::path::Path::new(d.as_str()).canonicalize().with_context(|| format!("dossier introuvable : {d}"))?);
+                }
+            }
+            if o.has("max") {
+                let gb: f64 = o.get("max").replace(',', ".").parse().ok().context("--max attend un nombre de Go")?;
+                for d in a.shares.clone() {
+                    a.set_limit(&d, gb);
+                }
+            }
+            println!("{}", send("access", order("save", &a)).await?["code"].as_str().unwrap_or(""));
+        }
+        "code" => {
+            let a = find()?;
+            if o.has("new") { println!("{}", send("access", order("rotate", &a.access)).await?["code"].as_str().unwrap_or("")) } else { println!("{}", a.code) }
+        }
+        "pause" | "resume" => {
+            send("access", order("save", &server::Access { paused: what == "pause", ..find()?.access.clone() })).await?;
+            println!("fait");
+        }
+        "remove" => {
+            send("access", order("delete", &find()?.access)).await?;
+            println!("supprimé, connexions coupées");
+        }
+        _ => bail!("pclink access [list | add | code | pause | resume | remove] (voir pclink help)"),
+    }
+    Ok(0)
 }
 
 async fn status(json: bool) -> Result<()> {

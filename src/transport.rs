@@ -156,12 +156,20 @@ pub async fn handshake_client(mut wire: Wire, key: &[u8; 32], hello: &Hello) -> 
     Ok(NoiseStream { wire, t, rbuf: Bytes::new(), wbuf: vec![] })
 }
 
-pub async fn handshake_server(mut wire: Wire, key: &[u8; 32]) -> Result<(NoiseStream, Hello)> {
+/// Also returns which of the `keys` was used: each one is a different access to this PC.
+pub async fn handshake_server(mut wire: Wire, keys: &[[u8; 32]]) -> Result<(NoiseStream, Hello, usize)> {
     let wait = Duration::from_secs(15);
-    let mut hs = snow::Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.psk(0, key)?.build_responder()?;
     let mut buf = vec![0u8; 65535];
     let m = tokio::time::timeout(wait, wire.next()).await?.context("fermé")??;
-    let Ok(n) = hs.read_message(&m, &mut buf) else {
+    let mut found = None;
+    for (i, key) in keys.iter().enumerate() {
+        let mut hs = snow::Builder::new(PATTERN.parse()?).prologue(PROLOGUE)?.psk(0, key)?.build_responder()?;
+        if let Ok(n) = hs.read_message(&m, &mut buf) {
+            found = Some((hs, n, i));
+            break;
+        }
+    }
+    let Some((mut hs, n, which)) = found else {
         let _ = wire.send(Bytes::from_static(DENY)).await;
         // Closing at once could overtake the answer: the other side hangs up first.
         let _ = tokio::time::timeout(Duration::from_secs(2), wire.next()).await;
@@ -177,7 +185,7 @@ pub async fn handshake_server(mut wire: Wire, key: &[u8; 32]) -> Result<(NoiseSt
     if &buf[..n] != b"ok" {
         bail!("confirmation invalide");
     }
-    Ok((NoiseStream { wire, t, rbuf: Bytes::new(), wbuf: vec![] }, hello))
+    Ok((NoiseStream { wire, t, rbuf: Bytes::new(), wbuf: vec![] }, hello, which))
 }
 
 // ------------------------------------------------------------------ streams
@@ -439,11 +447,11 @@ mod tests {
     use super::*;
     use crate::common::random;
 
-    async fn pair(a: [u8; 32], b: [u8; 32]) -> (Result<NoiseStream>, Result<(NoiseStream, Hello)>) {
+    async fn pair(a: [u8; 32], b: [u8; 32]) -> (Result<NoiseStream>, Result<(NoiseStream, Hello, usize)>) {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = l.local_addr().unwrap();
         let c = async { handshake_client(tcp_wire(TcpStream::connect(addr).await.unwrap()), &a, &Hello { node: false, name: "x".into() }).await };
-        let s = async { handshake_server(tcp_wire(l.accept().await.unwrap().0), &b).await };
+        let s = async { handshake_server(tcp_wire(l.accept().await.unwrap().0), &[random(), b]).await };
         tokio::join!(c, s)
     }
 
@@ -451,8 +459,8 @@ mod tests {
     async fn encrypted_streams() {
         let k = random();
         let (c, s) = pair(k, k).await;
-        let (s, hello) = s.unwrap();
-        assert_eq!(hello.name, "x");
+        let (s, hello, which) = s.unwrap();
+        assert_eq!((hello.name.as_str(), which), ("x", 1));
         let _srv = Mux::new(s, false, |mut st| {
             tokio::spawn(async move {
                 let h: Head = serde_json::from_str(&read_line(&mut st).await.unwrap()).unwrap();

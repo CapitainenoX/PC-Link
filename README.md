@@ -114,6 +114,30 @@ B reaches A by itself, so it needs no code of its own. When A changes
 its code, give the new one to B again (*Code du groupe*, or `--join`): it is never sent to members,
 because a stolen code is a reason to change it. In the panel: *Accès* → *groupe d'un autre PC*. Separate codes work side by side too.
 
+## Different codes for different people
+
+One PC can hand out several codes, each with its own folders, limits and rights: *Accès* (key 7), or
+`pclink access`. Each code can be copied, renewed, paused or deleted alone; the others notice nothing.
+
+| Level | Can do |
+|---|---|
+| Files | the folders you picked, nothing else |
+| Files + terminal | also run commands, with your Windows account |
+| Full management | also change PC-Link's settings there |
+
+```
+pclink access add Paul D:\photos --max 20        prints Paul's code
+pclink access add Me --admin                     a code to manage this PC from another one
+pclink access pause Paul                         pclink access remove Paul
+```
+
+**Managing a PC from another one**: connect with a full management code, then *Mes PC* → the PC →
+*Gérer PC-Link* (or `--pc NAME` after `pclink access`). You get the same page as on the spot. PC-Link
+refuses changes that would cut you off: your own code, or the way that PC connects.
+
+Give *terminal* only to people you trust: a command can do anything your Windows account can, including
+reading the other codes. *Files* is the level for everybody else.
+
 ## Security
 
 - Over the Internet, PCs find each other with [iroh](https://iroh.computer): they meet through its public

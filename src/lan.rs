@@ -38,7 +38,7 @@ pub struct Found {
 }
 
 /// Answer discovery queries (runs for the server's whole life).
-pub async fn responder(name: String, port: u16, id: impl Fn() -> String) {
+pub async fn responder(name: String, port: u16, mine: impl Fn(&str) -> bool) {
     let bind = || -> std::io::Result<UdpSocket> {
         let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
         s.set_reuse_address(true)?; // several servers on one PC all hear the broadcast
@@ -57,7 +57,7 @@ pub async fn responder(name: String, port: u16, id: impl Fn() -> String) {
         if q.pclink != 2 || q.q != "who" {
             continue;
         }
-        let hit = !q.id.is_empty() && q.id == id();
+        let hit = !q.id.is_empty() && mine(&q.id);
         if q.id.is_empty() || hit {
             let r = Found { name: name.clone(), port, hit, addr: None };
             let _ = s.send_to(&serde_json::to_vec(&r).unwrap(), from).await;

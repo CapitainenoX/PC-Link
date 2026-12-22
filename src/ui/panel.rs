@@ -4,7 +4,7 @@
 use super::*;
 use crate::agent::{self, LinkInfo, Req};
 use crate::common::*;
-use crate::server::{self, Config, Status};
+use crate::server::{self, Access, Config, Status};
 use crate::{ai, lan, manage, mount, update};
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyEventKind, MouseButton, MouseEventKind};
@@ -13,7 +13,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
-const PAGES: [&str; 6] = ["Accueil", "Partager ce PC", "Mes PC", "PC du réseau", "Journal", "Réglages"];
+const PAGES: [&str; 7] = ["Accueil", "Partager ce PC", "Mes PC", "PC du réseau", "Journal", "Réglages", "Accès"];
 
 #[derive(Clone, Debug, PartialEq)]
 enum Do {
@@ -61,6 +61,19 @@ enum Do {
     CheckUpdate,
     Update,
     // answers
+    // accesses, here or on a PC we manage
+    Manage(Option<String>),
+    Access(String),
+    NewAccess,
+    NewLevel(String, bool, bool, bool),
+    NewFolder(Box<Access>),
+    Save(Box<Access>),
+    AskAdmin(Box<Access>),
+    AddFolder(Box<Access>),
+    Folder(Box<Access>, usize),
+    FolderLimit(Box<Access>, usize),
+    Order(&'static str, String),
+    AskDelete(Box<Access>),
     Decide(u64, bool),
     Close,
 }
@@ -90,6 +103,8 @@ struct Snap {
     installed: bool,
     auto: bool,
     claude: bool,
+    /// The PC being managed, as it describes itself.
+    far: Option<Result<Status, String>>,
 }
 
 enum Msg {
@@ -100,6 +115,8 @@ enum Msg {
     Code(String, Result<String, String>),
     Update(Option<update::Release>, bool),
     Held(crate::transport::BoxIo),
+    /// Done, with a code to copy when there is one.
+    Access(Result<(String, Option<String>), String>),
 }
 
 struct App {
@@ -130,6 +147,12 @@ struct App {
     held: Vec<crate::transport::BoxIo>,
     /// The dashboard, in place of the home page (F2).
     dash: bool,
+    /// PC whose accesses are shown (None = this one); the poll reads it too.
+    manage: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    /// Access whose menu opens again once its change is applied.
+    again: Option<String>,
+    /// Last configuration seen, to follow changes made elsewhere without losing edits made here.
+    seen_cfg: Option<Config>,
 }
 
 fn onoff(b: bool) -> &'static str {
@@ -152,8 +175,11 @@ impl App {
             enter: None,
             held: vec![],
             dash: false,
+            manage: Default::default(),
+            again: None,
+            seen_cfg: None,
             sel: 0,
-            cfg: Config::load().unwrap_or_default(),
+            cfg: Config { accesses: vec![], ..Config::load().unwrap_or_default() },
             show: false,
             pop: None,
             seen: vec![],
@@ -201,8 +227,95 @@ impl App {
         });
     }
 
+    fn target(&self) -> Option<String> {
+        self.manage.lock().clone()
+    }
+
+    /// The PC whose accesses are shown.
+    fn view(&self) -> Option<&Status> {
+        if self.target().is_some() { self.s.far.as_ref().and_then(|f| f.as_ref().ok()) } else { self.s.server.as_ref() }
+    }
+
+    fn access(&self, id: &str) -> Option<Access> {
+        let s = self.view()?;
+        if id.is_empty() { Some(s.cfg.main()) } else { s.accesses.iter().find(|a| a.access.id == id).map(|a| a.access.clone()) }
+    }
+
+    /// Send an order to the PC shown, then say what happened.
+    fn order(&mut self, what: &str, op: &'static str, cmd: String, done: String) {
+        if let Some(b) = &self.busy {
+            let m = format!("Patiente : {b} en cours");
+            return self.say(m, true);
+        }
+        self.busy = Some(what.into());
+        self.note = None;
+        let (tx, target) = (self.tx.clone(), self.target());
+        self.rt.spawn(async move {
+            let h = Head { op: op.into(), cmd, ..Default::default() };
+            let r = async {
+                match target {
+                    Some(pc) => crate::transport::ask(agent::open(&pc, h).await?).await,
+                    None => server::local(h).await,
+                }
+            }
+            .await;
+            let _ = tx.send(Msg::Access(r.map(|v| {
+                // Only a code that did not exist before is worth taking the clipboard for.
+                let fresh = done.ends_with("créé") || done.starts_with("Nouveau code");
+                (done, v["code"].as_str().filter(|_| fresh).map(str::to_string))
+            }).map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    fn save_access(&mut self, a: Access) {
+        self.pop = None;
+        self.again = Some(a.id.clone());
+        if a.id.is_empty() && a.name.is_empty() {
+            // The main code lives in the general settings.
+            let Some(s) = self.view() else { return };
+            let c = Config { shares: a.shares, limits: a.limits, terminal: a.terminal, admin: a.admin, ..s.cfg.clone() };
+            return self.order("enregistrement", "configure", serde_json::to_string(&c).unwrap_or_default(), "Code principal modifié".into());
+        }
+        let new = a.id.is_empty();
+        let done = format!("Accès « {} » {}", a.name, if new { "créé" } else { "modifié" });
+        if new {
+            self.again = None;
+        }
+        self.order("enregistrement", "access", serde_json::json!({ "do": "save", "access": a }).to_string(), done);
+    }
+
+    fn access_menu(&mut self, id: &str) {
+        let Some(a) = self.access(id) else { return };
+        let main = id.is_empty();
+        let info = self.view().and_then(|s| s.accesses.iter().find(|x| x.access.id == id).cloned());
+        let code = if main { self.view().map(|s| s.code.clone()) } else { info.as_ref().map(|i| i.code.clone()) }.unwrap_or_default();
+        let b = |a: &Access| Box::new(a.clone());
+        let mut items = vec![];
+        if !code.is_empty() {
+            items.push(it("Copier ce code", "à donner à la personne", Do::CopyText(code)));
+        }
+        items.push(it(format!("{} Terminal", onoff(a.terminal)), "lancer des commandes sur ce PC", Do::Save(Box::new(Access { terminal: !a.terminal, ..a.clone() }))));
+        items.push(it(format!("{} Gestion complète", onoff(a.admin)), "régler PC-Link à distance", if a.admin { Do::Save(Box::new(Access { admin: false, ..a.clone() })) } else { Do::AskAdmin(b(&a)) }));
+        for (i, d) in a.shares.iter().enumerate() {
+            let max = a.limits.get(d).map_or("sans limite".into(), |m| format!("max {m} Go"));
+            items.push(it(format!("[x] {}", cut_left(d, 32)), max, Do::Folder(b(&a), i)));
+        }
+        items.push(it("[+] Ajouter un dossier", "", Do::AddFolder(b(&a))));
+        if !main {
+            items.push(it(if a.paused { "Réactiver" } else { "Mettre en pause" }, if a.paused { "" } else { "coupe l'accès sans le supprimer" }, Do::Save(Box::new(Access { paused: !a.paused, ..a.clone() }))));
+            items.push(it("Changer son code", "l'ancien est refusé tout de suite", Do::Order("rotate", id.into())));
+            items.push(it("Supprimer cet accès", "", Do::AskDelete(b(&a))));
+        }
+        items.push(it("Retour", "", Do::Close));
+        let mut text = vec![format!("Niveau : {}", a.level())];
+        if a.terminal && !a.admin {
+            text.push("Le terminal permet de tout faire avec ton compte Windows : à réserver aux personnes de confiance.".into());
+        }
+        self.pop = Some(Pop::Menu { title: if main { "Code principal".into() } else { a.name.clone() }, text, items, sel: 0 });
+    }
+
     fn changed(&self) -> bool {
-        self.s.server.as_ref().is_some_and(|s| Config { active: true, ..s.cfg.clone() } != Config { active: true, ..self.cfg.clone() })
+        self.s.server.as_ref().is_some_and(|s| Config { active: true, accesses: vec![], ..s.cfg.clone() } != Config { active: true, accesses: vec![], ..self.cfg.clone() })
     }
 
     fn route(&self) -> &'static str {
@@ -249,6 +362,17 @@ impl App {
                 None => vec![row("État", "□ arrêté. Coche ce que tu partages, puis « Démarrer ».".into())],
             },
             2 => vec![],
+            6 => {
+                let who = self.target();
+                let mut v = vec![row("PC", who.clone().unwrap_or_else(|| format!("{} (celui-ci)", host_name())))];
+                match (&who, &self.s.far, &self.s.server) {
+                    (Some(_), None, _) => v.push(row("État", "connexion…".into())),
+                    (Some(_), Some(Err(e)), _) => v.push(row("État", e.clone())),
+                    (Some(_), Some(Ok(s)), _) | (None, _, Some(s)) => v.push(row("État", format!("{} {}", dot(s.online), s.message))),
+                    _ => v.push(row("État", "□ rien n'est partagé".into())),
+                }
+                v
+            }
             3 => vec![row("À quoi ça sert", "voir les PC de ton Wi-Fi qui ont PC-Link ouvert, et récupérer leur code sans rien recopier.".into())],
             5 => {
                 let i = if self.s.installed { format!("■ installé dans {}", manage::install_dir().display()) } else { "□ pas installé : tu l'utilises depuis son fichier".into() };
@@ -301,16 +425,17 @@ impl App {
                     v.push(it(format!("[x] {}", cut_left(d, 34)), what, Do::Disk(i)));
                 }
                 v.push(it("[+] Ajouter un dossier ou un disque", "chacun devient un lecteur chez l'autre", Do::AddDisk));
-                v.push(it("Accès", self.route(), Do::Route));
+                v.push(it("Connexion", self.route(), Do::Route));
                 if self.cfg.route == "join" {
                     v.push(it("Code du groupe", if self.cfg.join.is_empty() { "à coller" } else { "à remplacer si le PC principal a changé le sien" }, Do::Group));
                 }
                 match (&self.s.server, self.changed()) {
                     (None, _) => v.push(it("Démarrer", "continue même si tu fermes cette fenêtre", Do::Start)),
-                    (Some(_), true) => v.push(it("Appliquer les changements", "redémarre le partage", Do::Start)),
+                    (Some(_), true) => v.push(it("Appliquer les changements", "tout de suite, les terminaux restent ouverts", Do::Start)),
                     _ => {}
                 }
                 if self.s.server.is_some() {
+                    v.push(it("Donner accès à d'autres personnes", "chacune son code, ses dossiers et ses droits", Do::Page(6)));
                     v.push(it("Arrêter le partage", "", Do::Stop));
                 }
             }
@@ -362,6 +487,23 @@ impl App {
                     Some(u) => it(format!("Mettre à jour vers {}", u.version), "", Do::Update),
                     None => it("Chercher une mise à jour", "", Do::CheckUpdate),
                 });
+            }
+            6 => {
+                if let Some(s) = self.view() {
+                    v.push(it("■ Code principal", describe(&s.cfg.main(), None), Do::Access(String::new())));
+                    for a in &s.accesses {
+                        v.push(it(format!("{} {}", dot(!a.access.paused), a.access.name), describe(&a.access, Some(a.connected)), Do::Access(a.access.id.clone())));
+                    }
+                    v.push(it("[+] Nouvel accès", "un code pour une autre personne, avec ses propres droits", Do::NewAccess));
+                } else if self.target().is_none() {
+                    v.push(it("Partager ce PC d'abord", "les accès se créent une fois le partage démarré", Do::Page(1)));
+                }
+                if self.target().is_some() {
+                    v.push(it("< Revenir à ce PC", "", Do::Manage(None)));
+                }
+                for p in self.s.agent.links.iter().filter(|l| l.online).flat_map(|l| &l.pcs).filter(|p| p.admin && Some(&p.name) != self.target().as_ref()) {
+                    v.push(it(format!("> Gérer {}", p.name), "ses accès et son code principal", Do::Manage(Some(p.name.clone()))));
+                }
             }
             _ => {}
         }
@@ -427,6 +569,15 @@ impl App {
             Do::Start => {
                 if self.cfg.route == "join" && Link::decode(&self.cfg.join).is_err() {
                     return self.act(Do::Group);
+                }
+                // Same way to connect: the running share takes the new settings without restarting.
+                if self.s.server.as_ref().is_some_and(|s| s.cfg.route == self.cfg.route && s.cfg.join == self.cfg.join && s.version == VERSION) {
+                    let cmd = serde_json::to_string(&Config { accesses: vec![], ..self.cfg.clone() }).unwrap_or_default();
+                    self.job("enregistrement", async move {
+                        server::local(Head { op: "configure".into(), cmd, ..Default::default() }).await?;
+                        Ok("Changements appliqués".into())
+                    });
+                    return false;
                 }
                 let c = self.cfg.clone();
                 self.job("démarrage du partage", async move { manage::start_server(c).await.map(|_| "Partage démarré. Tu peux fermer cette fenêtre".into()) });
@@ -495,6 +646,52 @@ impl App {
                     let _ = tx.send(Msg::Code(name, r.map_err(|e| format!("{e:#}"))));
                 });
             }
+            Do::Manage(pc) => {
+                self.pop = None;
+                *self.manage.lock() = pc;
+                self.s.far = None;
+                self.goto(6);
+            }
+            Do::Access(id) => self.access_menu(&id),
+            Do::NewAccess => self.pop = Some(Pop::Input { title: "Nouvel accès".into(), hint: "À qui donnes-tu ce code ? Par exemple : Paul, ou équipe build.".into(), input: Input::default(), act: Do::NewAccess }),
+            Do::NewLevel(name, files, terminal, admin) => {
+                let a = Access { name, terminal, admin, ..Default::default() };
+                if files { return self.act(Do::NewFolder(Box::new(a))) }
+                self.save_access(a);
+            }
+            Do::NewFolder(a) | Do::AddFolder(a) => self.pop = Some(Pop::Input { title: format!("Dossier pour {}", if a.name.is_empty() { "le code principal" } else { &a.name }), hint: format!("Chemin sur {} : un dossier (D:\\projets) ou un disque entier (E:\\).", self.target().unwrap_or("ce PC".into())), input: Input::default(), act: Do::AddFolder(a) }),
+            Do::Save(a) => self.save_access(*a),
+            Do::AskAdmin(a) => {
+                let yes = Box::new(Access { admin: true, ..(*a).clone() });
+                self.pop = Some(Pop::Menu {
+                    title: "Gestion complète".into(),
+                    text: vec!["Ce code pourra créer, voir et couper tous les accès de ce PC, choisir les dossiers partagés, activer le terminal et mettre PC-Link à jour.".into(), String::new(), "Autant dire : le contrôle total. Réserve-le à toi-même.".into()],
+                    items: vec![it("Donner la gestion complète", "", Do::Save(yes)), it("Annuler", "", Do::Access(a.id.clone()))],
+                    sel: 1,
+                });
+            }
+            Do::Folder(a, i) => {
+                let Some(d) = a.shares.get(i).cloned() else { return false };
+                let mut without = (*a).clone();
+                without.shares.remove(i);
+                without.limits.remove(&d);
+                let mut free = (*a).clone();
+                free.set_limit(&d, 0.0);
+                self.pop = Some(Pop::Menu {
+                    title: cut_left(&d, 50),
+                    text: vec!["La limite est ce que ce code peut ajouter ici, en tout.".into()],
+                    items: vec![it("Fixer une limite en Go", "", Do::FolderLimit(a.clone(), i)), it("Sans limite", "", Do::Save(Box::new(free))), it("Retirer ce dossier", "", Do::Save(Box::new(without))), it("Retour", "", Do::Access(a.id.clone()))],
+                    sel: 0,
+                });
+            }
+            Do::FolderLimit(a, i) => self.pop = Some(Pop::Input { title: "Limite en Go".into(), hint: "Le plus que ce code peut ajouter dans ce dossier. S'il reste moins de place sur le disque, c'est la place réelle qui compte.".into(), input: Input::default(), act: Do::FolderLimit(a, i) }),
+            Do::Order(what, id) => {
+                self.pop = None;
+                let name = self.access(&id).map(|a| a.name).unwrap_or_default();
+                let cmd = serde_json::json!({ "do": what, "access": Access { id, ..Default::default() } }).to_string();
+                self.order("enregistrement", "access", cmd, if what == "delete" { format!("Accès « {name} » supprimé") } else { format!("Nouveau code pour « {name} »") });
+            }
+            Do::AskDelete(a) => self.pop = Some(Pop::Menu { title: format!("Supprimer « {} » ?", a.name), text: vec!["Son code cesse de marcher et ses connexions sont coupées tout de suite.".into()], items: vec![it("Annuler", "", Do::Access(a.id.clone())), it("Supprimer", "", Do::Order("delete", a.id.clone()))], sel: 0 }),
             Do::Decide(id, yes) => {
                 self.pop = None;
                 self.job("réponse", async move {
@@ -613,6 +810,38 @@ impl App {
                     Err(e) => self.say(format!("{e:#}"), false),
                 }
             }
+            Do::NewAccess if !v.is_empty() => {
+                let n = || v.clone();
+                self.pop = Some(Pop::Menu {
+                    title: format!("Que peut faire « {} » ?", cut(&v, 30)),
+                    text: vec![],
+                    items: vec![
+                        it("Fichiers seulement", "un dossier de ton choix, rien d'autre", Do::NewLevel(n(), true, false, false)),
+                        it("Fichiers + terminal", "personne de confiance", Do::NewLevel(n(), true, true, false)),
+                        it("Terminal seulement", "personne de confiance", Do::NewLevel(n(), false, true, false)),
+                        it("Gestion complète", "contrôle total, pour toi", Do::NewLevel(n(), false, true, true)),
+                        it("Annuler", "", Do::Close),
+                    ],
+                    sel: 0,
+                });
+            }
+            Do::AddFolder(mut a) if !v.is_empty() => {
+                if self.target().is_none() && !std::path::Path::new(&v).is_dir() {
+                    self.say(format!("Dossier introuvable : {v}"), false);
+                } else {
+                    if !a.shares.contains(&v) {
+                        a.shares.push(v);
+                    }
+                    self.save_access(*a);
+                }
+            }
+            Do::FolderLimit(mut a, i) => match (v.trim_end_matches(|c: char| c.is_alphabetic() || c == ' ').replace(',', ".").parse::<f64>(), a.shares.get(i).cloned()) {
+                (Ok(gb), Some(d)) if gb >= 0.0 => {
+                    a.set_limit(&d, gb);
+                    self.save_access(*a);
+                }
+                _ => self.say("Écris un nombre de Go, par exemple 50", false),
+            },
             Do::AddTemp => match Link::decode(&v) {
                 Ok(l) => {
                     self.goto(0);
@@ -646,6 +875,9 @@ impl App {
                 if let Some(c) = d.letter {
                     items.push(it(format!("Ouvrir {c}: dans l'Explorateur"), format!("{} ({})", d.name, d.pc), Do::Explore(c)));
                 }
+            }
+            for p in l.pcs.iter().filter(|p| l.online && p.admin) {
+                items.push(it(format!("Gérer PC-Link sur {}", p.name), "accès, dossiers, droits", Do::Manage(Some(p.name.clone()))));
             }
             for p in l.pcs.iter().filter(|_| l.online) {
                 let old = self.update.as_ref().is_some_and(|u| update::newer(&u.version, &p.version)) || update::newer(VERSION, &p.version);
@@ -699,13 +931,24 @@ impl App {
                 self.last = Some((Instant::now(), rx, tx));
                 let first = !self.ready;
                 self.ready = true;
-                if first && let Some(sv) = &s.server {
-                    self.cfg = sv.cfg.clone();
+                // Follow the settings of the running share, unless some are being edited here.
+                if let Some(sv) = &s.server {
+                    if first || self.seen_cfg.as_ref().is_some_and(|c| *c == self.cfg) {
+                        self.cfg = sv.cfg.clone();
+                    }
+                    if first || self.seen_cfg.is_some() || self.cfg == sv.cfg {
+                        self.seen_cfg = Some(sv.cfg.clone());
+                    }
                 }
                 if *s == self.s && !first {
                     return moving;
                 }
                 self.s = *s;
+                if self.busy.is_none() && self.pop.is_none() && self.page == 6 {
+                    if let Some(id) = self.again.take() {
+                        self.access_menu(&id);
+                    }
+                }
                 // Someone on the network asks for the code: show it whatever the page.
                 if let Some(a) = self.s.server.as_ref().and_then(|s| s.pending.iter().find(|a| !self.seen.contains(&a.id))).cloned() {
                     self.seen.push(a.id);
@@ -726,6 +969,20 @@ impl App {
                 }
             }
             Msg::Held(h) => self.held.push(h),
+            Msg::Access(r) => {
+                self.busy = None;
+                match r {
+                    Ok((m, Some(code))) => {
+                        let ok = copy(&code);
+                        self.say(format!("{m}{}", if ok { ", son code est copié" } else { "" }), true);
+                    }
+                    Ok((m, None)) => self.say(m, true),
+                    Err(e) => {
+                        self.again = None;
+                        self.say(e, false);
+                    }
+                }
+            }
             Msg::Found(f) => {
                 self.scanning = false;
                 self.found = Some(f);
@@ -818,7 +1075,7 @@ impl App {
         let n = self.items().len();
         // French keyboards type &é"'(- on the 1–6 keys.
         let code = match k.code {
-            KeyCode::Char(c) => KeyCode::Char("&é\"'(-".chars().position(|x| x == c).map_or(c, |i| (b'1' + i as u8) as char)),
+            KeyCode::Char(c) => KeyCode::Char("&é\"'(-è".chars().position(|x| x == c).map_or(c, |i| (b'1' + i as u8) as char)),
             c => c,
         };
         let turn = |p: usize, d: usize| (p + d) % PAGES.len();
@@ -833,7 +1090,7 @@ impl App {
             KeyCode::Esc => self.goto(0),
             KeyCode::Left | KeyCode::BackTab => self.goto(turn(self.page, PAGES.len() - 1)),
             KeyCode::Right | KeyCode::Tab => self.goto(turn(self.page, 1)),
-            KeyCode::Char(c @ '1'..='6') => self.goto(c as usize - '1' as usize),
+            KeyCode::Char(c @ '1'..='7') => self.goto(c as usize - '1' as usize),
             KeyCode::PageUp => self.scroll += 10,
             KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::Up if n > 0 => self.sel = (self.sel + n - 1) % n,
@@ -1140,8 +1397,10 @@ impl App {
                 for (i, l) in lines.iter().enumerate() {
                     text(f, Rect { y: r.y + i as u16, ..r }, Span::styled(l.clone(), st(FG)));
                 }
-                for (i, x) in items.iter().enumerate() {
-                    let row = Rect { y: r.y + (lines.len() + 1 + i) as u16, height: 1, ..r };
+                let room = (r.height as usize).saturating_sub(lines.len() + 1).max(1);
+                let skip = (*s + 1).saturating_sub(room);
+                for (i, x) in items.iter().enumerate().skip(skip).take(room) {
+                    let row = Rect { y: r.y + (lines.len() + 1 + i - skip) as u16, height: 1, ..r };
                     let l = format!("{:<w$}", cut(&format!(" {}   {}", x.label, x.detail), r.width as usize), w = r.width as usize);
                     text(f, row, Span::styled(l, if i == *s { sel() } else { st(MID) }));
                     self.hits.push((row, false, i));
@@ -1181,19 +1440,48 @@ fn disk(name: &str, d: &Share, w: usize) -> Vec<Span<'static>> {
     vec![Span::styled(format!("{:<14} ", cut(name, 14)), st(FG)), Span::styled(bar(full, g), st(MID)), Span::styled(s, st(FG))]
 }
 
+/// "fichiers : mc (max 50 Go), docs · 1 connecté"
+fn describe(a: &Access, connected: Option<usize>) -> String {
+    let d: Vec<String> = a.shares.iter().map(|d| {
+        let n = d.trim_end_matches(['\\', '/']).rsplit(['\\', '/']).next().unwrap_or(d).to_string();
+        match a.limits.get(d) { Some(m) => format!("{n} (max {m} Go)"), None => n }
+    }).collect();
+    let mut s = a.level().to_string();
+    if !d.is_empty() {
+        s += &format!(" : {}", d.join(", "));
+    }
+    match connected {
+        _ if a.paused => s += ", en pause",
+        Some(n) if n > 0 => s += &format!(", {n} connecté(s)"),
+        _ => {}
+    }
+    s
+}
+
 fn spaced(n: &str) -> String {
     n.chars().map(|c| c.to_string()).collect::<Vec<_>>().join(" ")
 }
 
-async fn snap() -> Snap {
-    let (server, agent) = tokio::join!(server::status(), agent::state());
+async fn snap(manage: Option<String>) -> Snap {
+    let far = async {
+        let pc = manage?;
+        let r = async {
+            let v = tokio::time::timeout(Duration::from_secs(10), async { crate::transport::ask(agent::open(&pc, Head { op: "status".into(), ..Default::default() }).await?).await }).await??;
+            anyhow::Ok(serde_json::from_value::<Status>(v)?)
+        };
+        Some(r.await.map_err(|e| format!("{e:#}")))
+    };
+    let (server, agent, far) = tokio::join!(server::status(), agent::state(), far);
     let (logs, installed, auto, claude) = tokio::task::spawn_blocking(|| (read_logs(400), manage::installed(), manage::autostart(), ai::claude_ready(&ai::claude_file()))).await.unwrap_or_default();
-    Snap { server, agent, logs, installed, auto, claude }
+    Snap { server, agent, logs, installed, auto, claude, far }
 }
 
-fn feed(rt: &Handle, tx: Sender<Msg>) -> tokio::task::JoinHandle<()> {
+fn feed(rt: &Handle, tx: Sender<Msg>, manage: std::sync::Arc<parking_lot::Mutex<Option<String>>>) -> tokio::task::JoinHandle<()> {
     rt.spawn(async move {
-        while tx.send(Msg::Snap(Box::new(snap().await))).is_ok() {
+        while tx.send(Msg::Snap(Box::new({
+            let pc = manage.lock().clone();
+            snap(pc).await
+        }))).is_ok() {
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
     })
@@ -1213,7 +1501,7 @@ pub fn run(rt: &Handle, page: usize, temp: Option<String>) -> Result<()> {
     if let Some(c) = temp {
         app.submit(Do::AddTemp, c);
     }
-    let mut poll = feed(rt, tx.clone());
+    let mut poll = feed(rt, tx.clone(), app.manage.clone());
     std::thread::spawn(move || {
         if let Some(r) = update::check_quietly() {
             let _ = tx.send(Msg::Update(Some(r), false));
@@ -1232,7 +1520,7 @@ pub fn run(rt: &Handle, page: usize, temp: Option<String>) -> Result<()> {
                 app.say(format!("{e:#}"), false);
             }
             tui.t.clear()?;
-            poll = feed(rt, app.tx.clone());
+            poll = feed(rt, app.tx.clone(), app.manage.clone());
             dirty = true;
         }
         // Redraw only when something changed: the old Windows console is slow, and idle must cost nothing.
@@ -1333,7 +1621,7 @@ mod tests {
         a.on(Msg::Snap(Box::new(sample())));
         a.cfg.shares = vec!["D:\\un\\dossier\\vraiment\\tres\\long\\pour\\tester\\la\\coupe".into(); 9];
         for (w, h) in [(120, 30), (80, 25), (60, 20), (40, 12), (20, 5), (200, 60)] {
-            for p in [0, 1, 2, 4, 5] {
+            for p in [0, 1, 2, 4, 5, 6] {
                 a.goto(p);
                 for _ in 0..a.items().len().max(1) {
                     let s = render(&mut a, w, h);

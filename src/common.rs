@@ -158,6 +158,10 @@ pub struct Pc {
     pub terms: Vec<Term>,
     /// Lasting address of the PC that answers the code; clients save it in place of an older one.
     pub base: String,
+    /// This code may also change PC-Link's settings there.
+    pub admin: bool,
+    /// Name of the access used, when it is not the main code.
+    pub access: String,
 }
 
 impl Pc {

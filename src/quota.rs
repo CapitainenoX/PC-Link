@@ -29,6 +29,8 @@ pub fn free_space(p: &Path) -> (u64, u64) {
 
 pub struct Quota {
     root: PathBuf,
+    /// Name in quota.json: the same folder may be shared several times, each with its own count.
+    tag: String,
     /// Bytes others may add; 0 = as much as the disk holds.
     pub limit: u64,
     /// What they have added so far (deleting gives room back). Survives restarts.
@@ -36,9 +38,10 @@ pub struct Quota {
 }
 
 impl Quota {
-    pub fn new(root: &Path, limit: u64) -> Arc<Quota> {
-        let used = load_json::<BTreeMap<String, u64>>("quota.json").and_then(|m| m.get(&root.to_string_lossy().to_string()).copied()).unwrap_or(0);
-        Arc::new(Quota { root: root.into(), limit, used: Mutex::new(if limit > 0 { used } else { 0 }) })
+    pub fn new(root: &Path, access: &str, limit: u64) -> Arc<Quota> {
+        let tag = if access.is_empty() { root.to_string_lossy().to_string() } else { format!("{access}|{}", root.display()) };
+        let used = load_json::<BTreeMap<String, u64>>("quota.json").and_then(|m| m.get(&tag).copied()).unwrap_or(0);
+        Arc::new(Quota { root: root.into(), tag, limit, used: Mutex::new(if limit > 0 { used } else { 0 }) })
     }
 
     fn save(&self, used: u64) {
@@ -46,7 +49,7 @@ impl Quota {
             static L: Mutex<()> = Mutex::new(());
             let _g = L.lock();
             let mut m: BTreeMap<String, u64> = load_json("quota.json").unwrap_or_default();
-            m.insert(self.root.to_string_lossy().into(), used);
+            m.insert(self.tag.clone(), used);
             save_json("quota.json", &m);
         }
     }
