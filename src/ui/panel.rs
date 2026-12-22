@@ -53,6 +53,7 @@ enum Do {
     // settings
     Install,
     Installation,
+    AllowNetwork,
     AskUninstall,
     Uninstall,
     Auto,
@@ -836,7 +837,19 @@ impl App {
             }
             Do::Install => {
                 self.pop = None;
-                self.job("installation", async { tokio::task::spawn_blocking(manage::install).await? });
+                // Installed by hand: settle the network at the same time. Refusing it does not undo the rest.
+                self.job("installation (Windows va demander une autorisation pour le réseau)", async {
+                    tokio::task::spawn_blocking(|| {
+                        let m = manage::install()?;
+                        if manage::network() != manage::Network::Always {
+                            if let Err(e) = manage::allow_network() {
+                                return Ok(format!("PC-Link est installé. Réseau : {e:#}"));
+                            }
+                        }
+                        Ok(m)
+                    })
+                    .await?
+                });
             }
             Do::Installation => {
                 let checks = manage::check();
@@ -847,11 +860,15 @@ impl App {
                     text.push("Installer ajoute une icône sur le Bureau, une dans le menu Démarrer et la commande « pclink ».".into());
                     items.push(it("Installer sur ce PC", "", Do::Install));
                 } else {
-                    let ok = checks.iter().all(|c| c.ok);
+                    let net = checks.iter().any(|c| c.name == "Réseau" && !c.ok);
+                    let ok = checks.iter().all(|c| c.ok || c.name == "Réseau");
                     text.push(String::new());
                     text.push(if ok { "Tout est en place." } else { "Il manque quelque chose : Réparer le remet." }.into());
                     if !ok {
                         items.push(it("Réparer", "", Do::Install));
+                    }
+                    if net {
+                        items.push(it("Autoriser le réseau une fois pour toutes", "une confirmation de Windows, puis plus aucune", Do::AllowNetwork));
                     }
                 }
                 items.push(it("Vérifier à nouveau", "", Do::Installation));
@@ -860,6 +877,10 @@ impl App {
                 }
                 items.push(it("Retour", "", Do::Close));
                 self.pop = Some(Pop::Menu { title: "Installation".into(), text, items, sel: 0 });
+            }
+            Do::AllowNetwork => {
+                self.pop = None;
+                self.job("Windows va demander une autorisation", async { tokio::task::spawn_blocking(|| manage::allow_network().map(|_| "Réseau autorisé : Windows ne demandera plus".to_string())).await? });
             }
             Do::AskUninstall => {
                 self.pop = Some(Pop::Menu {

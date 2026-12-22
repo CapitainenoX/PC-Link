@@ -316,7 +316,7 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             for c in &c {
                 println!("[{}] {:<15}{}", if c.ok { "x" } else { "!" }, c.name, c.info);
             }
-            return Ok(i32::from(c.is_empty() || c.iter().any(|c| !c.ok)));
+            return Ok(i32::from(c.is_empty() || c.iter().any(|c| !c.ok && c.name != "Réseau")));
         }
         "install" => println!("{}", manage::install()?),
         "uninstall" => println!("{}", rt.block_on(manage::uninstall())?),

@@ -127,25 +127,49 @@ pub fn open_explorer(letter: char) {
 /// boot, and let other PCs of the local network find this one.
 #[cfg(windows)]
 pub fn setup() -> Result<()> {
-    let script = r#"
-$exe=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('__EXE__'))
+    let exe = crate::manage::background_exe()?;
+    elevated(
+        &(r#"
 $p='HKLM:\SYSTEM\CurrentControlSet\Services\WebClient\Parameters'
 Set-ItemProperty $p FileSizeLimitInBytes 0xFFFFFFFF -Type DWord
 Set-ItemProperty $p FileAttributesLimitInBytes 50000000 -Type DWord
 Set-ItemProperty $p SendReceiveTimeoutInSec 600 -Type DWord
 Set-Service WebClient -StartupType Automatic
 Restart-Service WebClient -Force
-netsh advfirewall firewall delete rule name=PC-Link | Out-Null
+"#.to_string() + FIREWALL),
+        &exe,
+    )
+}
+
+/// Any older answer about this file goes first: a refusal would win over the permission.
+#[cfg(windows)]
+const FIREWALL: &str = r#"
+netsh advfirewall firewall delete rule name=all "program=$exe" | Out-Null
 netsh advfirewall firewall add rule name=PC-Link dir=in action=allow "program=$exe" enable=yes | Out-Null
+exit $LASTEXITCODE
 "#;
+
+#[cfg(windows)]
+pub fn firewall(exe: &std::path::Path) -> Result<()> {
+    elevated(FIREWALL, exe)
+}
+#[cfg(not(windows))]
+pub fn firewall(_: &std::path::Path) -> Result<()> {
+    Ok(())
+}
+
+/// Run a script as administrator, once Windows has asked. `$exe` in it is `exe`.
+#[cfg(windows)]
+fn elevated(script: &str, exe: &std::path::Path) -> Result<()> {
     // Handed over inline: a script file could be swapped by another program before it runs as admin.
     use base64::Engine;
     // The path is data in it, never code: PowerShell also accepts curly quotes as string ends.
     let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s.encode_utf16().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>());
-    let arg = format!("-NoProfile -EncodedCommand {}", b64(&script.replace("__EXE__", &b64(&std::env::current_exe()?.to_string_lossy()))));
-    let st = quiet(Command::new("powershell.exe").args(["-NoProfile", "-Command", &format!("Start-Process powershell.exe -Verb RunAs -Wait -ArgumentList '{arg}'")])).status()?;
+    let script = format!("$exe=[Text.Encoding]::Unicode.GetString([Convert]::FromBase64String('{}'))\n{script}", b64(&exe.to_string_lossy()));
+    let arg = format!("-NoProfile -EncodedCommand {}", b64(&script));
+    let st = quiet(Command::new("powershell.exe").args(["-NoProfile", "-Command", &format!("try{{$p=Start-Process powershell.exe -Verb RunAs -Wait -PassThru -WindowStyle Hidden -ArgumentList '{arg}' -ErrorAction Stop;exit $p.ExitCode}}catch{{exit 1}}")])).status()?;
     if !st.success() {
-        bail!("élévation refusée");
+        bail!("Windows n'a pas donné l'autorisation : rien n'a été changé");
     }
     Ok(())
 }

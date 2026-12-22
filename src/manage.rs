@@ -8,8 +8,24 @@ use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Start another pclink without any window; it survives this one and its terminal.
+/// The program that runs in the background, which is the part that uses the network. Windows asks about
+/// the firewall once per file: the portable exe, the installed copy and the one of the automatic start
+/// are the same program, so always run the same file.
+pub fn background_exe() -> std::io::Result<PathBuf> {
+    let me = std::env::current_exe()?;
+    // A test profile must not run the real installation.
+    if std::env::var_os("PCLINK_HOME").is_some() && std::env::var_os("PCLINK_INSTALL_DIR").is_none() {
+        return Ok(me);
+    }
+    let same = |p: &PathBuf| {
+        let size = |p: &PathBuf| p.metadata().map(|m| m.len()).ok();
+        *p == me || (size(p).is_some() && size(p) == size(&me) && std::fs::read(p).ok() == std::fs::read(&me).ok())
+    };
+    Ok([installed_exe(), state_dir().join("bin").join("pclink.exe")].into_iter().find(same).unwrap_or(me))
+}
+
 pub fn spawn_background(args: &[&str]) -> Result<()> {
-    let mut c = Command::new(std::env::current_exe()?);
+    let mut c = Command::new(background_exe()?);
     c.args(args).current_dir(state_dir()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     #[cfg(windows)]
     unsafe {
@@ -270,8 +286,59 @@ pub fn check() -> Vec<Check> {
                 v.push(Check { name, ok, info: if ok { "icône en place" } else { "pas d'icône" }.into() });
             }
         }
+        let (ok, info) = match network() {
+            Network::Always => (true, "autorisé partout, Windows ne demandera plus"),
+            Network::Some => (false, "autorisé, mais Windows redemandera sur un autre type de réseau"),
+            Network::Blocked => (false, "bloqué par le pare-feu Windows"),
+            Network::Unknown => (false, "Windows posera la question"),
+        };
+        v.push(Check { name: "Réseau", ok, info: info.into() });
     }
     v
+}
+
+/// What the Windows firewall says about the background program.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Network {
+    /// Allowed on every kind of network: Windows will not ask.
+    Always,
+    /// Allowed on some: Windows asks again on another kind (home, public Wi-Fi).
+    Some,
+    Blocked,
+    Unknown,
+}
+
+#[cfg(windows)]
+pub fn network() -> Network {
+    let Ok(exe) = background_exe() else { return Network::Unknown };
+    verdict(&reg::values(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"), &exe.to_string_lossy())
+}
+#[cfg(not(windows))]
+pub fn network() -> Network {
+    Network::Always
+}
+
+/// Rules look like "v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App=C:\…|Name=…|".
+#[cfg_attr(not(windows), allow(dead_code))]
+fn verdict(rules: &[String], exe: &str) -> Network {
+    let mut n = Network::Unknown;
+    for r in rules {
+        let has = |k: &str, v: &str| r.split('|').any(|p| p.split_once('=').is_some_and(|(a, b)| a == k && b.eq_ignore_ascii_case(v)));
+        if !has("App", exe) || !has("Active", "TRUE") || !has("Dir", "In") {
+            continue;
+        }
+        if has("Action", "Block") {
+            return Network::Blocked; // wins over any permission
+        }
+        let whole = !r.contains("|Profile=") && !r.contains("|Protocol=") && !r.contains("|RA4=") && !r.contains("|LPort");
+        n = if whole || n == Network::Always { Network::Always } else { Network::Some };
+    }
+    n
+}
+
+/// One Windows confirmation, then no question any more, on any network. Blocking.
+pub fn allow_network() -> Result<()> {
+    crate::mount::firewall(&background_exe()?)
 }
 
 /// Installed, then damaged by something else (a cleaner, an antivirus, another installer rewriting
@@ -285,6 +352,10 @@ pub fn repair() {
     if reg::get(&reg::uninstall(), "InstallLocation").is_some_and(|d| PathBuf::from(d) == install_dir()) {
         let r = if installed() {
             let r = command();
+            // An update replaces the program only: keep the version shown by Windows right.
+            if std::env::current_exe().ok() == Some(installed_exe()) {
+                let _ = reg::set(&reg::uninstall(), "DisplayVersion", VERSION, false);
+            }
             if start_menu().is_file() { r } else { r.and_then(|_| shortcut(&installed_exe(), &start_menu())) }
         } else {
             install().map(|_| log("client", "WARN", "l'installation avait disparu : remise en place"))
@@ -462,6 +533,27 @@ mod reg {
             Some(String::from_utf16_lossy(&b[..b.iter().position(|c| *c == 0).unwrap_or(b.len())]))
         }
     }
+    /// Every text value of a key of the machine.
+    pub fn values(key: &str) -> Vec<String> {
+        let mut v = vec![];
+        unsafe {
+            let mut k: HKEY = std::ptr::null_mut();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, w(key).as_ptr(), 0, KEY_READ, &mut k) != 0 {
+                return v;
+            }
+            let (mut name, mut data) = (vec![0u16; 16384], vec![0u16; 32768]);
+            for i in 0.. {
+                let (mut n, mut d, mut t) = (name.len() as u32, data.len() as u32 * 2, 0u32);
+                match RegEnumValueW(k, i, name.as_mut_ptr(), &mut n, std::ptr::null(), &mut t, data.as_mut_ptr() as _, &mut d) {
+                    0 if t == REG_SZ => v.push(String::from_utf16_lossy(&data[..d as usize / 2]).trim_end_matches('\0').to_string()),
+                    0 | 234 => {} // 234: too long to be one of ours
+                    _ => break,
+                }
+            }
+            RegCloseKey(k);
+        }
+        v
+    }
     pub fn set(key: &str, name: &str, v: &str, expand: bool) -> Result<()> {
         let d = w(v);
         let r = unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, w(key).as_ptr(), w(name).as_ptr(), if expand { REG_EXPAND_SZ } else { REG_SZ }, d.as_ptr() as _, d.len() as u32 * 2) };
@@ -480,5 +572,25 @@ mod reg {
     pub fn broadcast() {
         use windows_sys::Win32::UI::WindowsAndMessaging::*;
         unsafe { SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, w("Environment").as_ptr() as _, SMTO_ABORTIFHUNG, 1000, std::ptr::null_mut()) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn firewall_rules_are_understood() {
+        let r = |x: &str| format!("v2.33|{x}|Name=pclink|");
+        let exe = r"C:\App\pclink.exe";
+        let ask = |v: &[&str]| verdict(&v.iter().map(|x| r(x)).collect::<Vec<_>>(), exe);
+        let all = r"Action=Allow|Active=TRUE|Dir=In|App=C:\app\PCLINK.exe";
+        let one = r"Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App=C:\App\pclink.exe";
+        assert_eq!(ask(&[]), Network::Unknown);
+        assert_eq!(ask(&[r"Action=Allow|Active=TRUE|Dir=In|App=C:\autre\pclink.exe"]), Network::Unknown);
+        assert_eq!(ask(&[one]), Network::Some);
+        assert_eq!(ask(&[all, one]), Network::Always);
+        assert_eq!(ask(&[one, all]), Network::Always);
+        assert_eq!(ask(&[all, r"Action=Block|Active=TRUE|Dir=In|Protocol=17|Profile=Public|App=C:\App\pclink.exe"]), Network::Blocked);
+        assert_eq!(ask(&[r"Action=Allow|Active=FALSE|Dir=In|App=C:\App\pclink.exe"]), Network::Unknown);
     }
 }

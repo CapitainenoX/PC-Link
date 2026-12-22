@@ -121,6 +121,13 @@ B reaches A by itself, so it needs no code of its own. When A changes
 its code, give the new one to B again (*Code du groupe*, or `--join`): it is never sent to members,
 because a stolen code is a reason to change it. In the panel: *Accès* → *groupe d'un autre PC*. Separate codes work side by side too.
 
+## The Windows firewall question
+
+Windows asks once per program file and per kind of network. PC-Link always uses the network from the same
+file (the installed copy when there is one), so moving or updating the exe does not bring the question
+back. *Installation* → *Autoriser le réseau une fois pour toutes* settles it for every network with a single
+Windows confirmation; installing from the panel offers it by itself.
+
 ## State of each PC
 
 *Infos* (or *Mes PC* → a PC → *Infos et ressources*, or `pclink info [PC] [--json]`) shows its Windows,
