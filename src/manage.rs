@@ -36,6 +36,9 @@ struct Current {
 /// Called by the background programs: they are what an update restarts.
 pub fn remember_version() {
     let Ok(exe) = std::env::current_exe() else { return };
+    if !is_ours(&exe, &home()) {
+        return;
+    }
     if load_json::<Current>("current.json").is_none_or(|c| !c.exe.is_file() || !crate::update::newer(&c.version, VERSION)) {
         save_json("current.json", &Current { version: VERSION.into(), exe });
     }
@@ -45,7 +48,7 @@ pub fn remember_version() {
 pub fn newer_copy() -> Option<PathBuf> {
     let me = std::env::current_exe().ok()?;
     let c = load_json::<Current>("current.json")?;
-    (std::env::var_os("PCLINK_HANDED").is_none() && crate::update::newer(&c.version, VERSION) && c.exe.is_file() && !same_path(&c.exe, &me)).then_some(c.exe)
+    (std::env::var_os("PCLINK_HANDED").is_none() && crate::update::newer(&c.version, VERSION) && is_ours(&c.exe, &home()) && c.exe.is_file() && !same_path(&c.exe, &me)).then_some(c.exe)
 }
 
 fn same(a: &Path, b: &Path) -> bool {
@@ -68,14 +71,17 @@ fn home() -> PathBuf {
     std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_default()
 }
 
-/// Every `pclink.exe` of this user the firewall lets in. Only inside their own folder: elsewhere (a shared
-/// folder, the network) someone else could swap the file after we compared it.
-fn allowed(rules: &[String], home: &Path) -> Vec<PathBuf> {
+/// Inside the user's own folder: elsewhere (a shared folder, a USB stick, the network) someone else could
+/// swap the file before we run it.
+fn is_ours(p: &Path, home: &Path) -> bool {
     let parts = |p: &Path| p.components().map(|c| c.as_os_str().to_ascii_lowercase()).collect::<Vec<_>>();
-    let (home, mine) = (parts(home), home.is_absolute() && home.parent().is_some());
+    home.is_absolute() && home.parent().is_some() && parts(p).starts_with(&parts(home)) && !p.components().any(|c| c == std::path::Component::ParentDir)
+}
 
+/// Every `pclink.exe` of this user the firewall lets in.
+fn allowed(rules: &[String], home: &Path) -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = rules.iter().filter_map(|r| r.split('|').find_map(|p| p.strip_prefix("App="))).map(PathBuf::from).collect();
-    v.retain(|p| mine && parts(p).starts_with(&home) && !p.components().any(|c| c == std::path::Component::ParentDir));
+    v.retain(|p| is_ours(p, home));
     v.retain(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("pclink.exe")) && matches!(verdict(rules, &p.to_string_lossy()), Network::Always | Network::Some));
     v.sort();
     v.dedup();
