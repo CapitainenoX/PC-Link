@@ -162,6 +162,9 @@ impl Door {
     }
 }
 
+/// How long a changed code can still be taken back.
+const UNDO: u64 = 600;
+
 pub struct Server {
     pub cfg: Mutex<Config>,
     name: String,
@@ -184,6 +187,8 @@ pub struct Server {
     meter: Mutex<crate::info::Meter>,
     warm: tokio::sync::Mutex<VecDeque<(Instant, Child)>>,
     stop: watch::Sender<bool>,
+    /// The main code before the last change: it can come back for a while (changed by mistake).
+    before: Mutex<Option<(Instant, [u8; 32])>>,
     /// Stopping only to start again: the public address must survive.
     restarting: std::sync::atomic::AtomicBool,
 }
@@ -400,6 +405,7 @@ impl Server {
             meter: Default::default(),
             warm: Default::default(),
             stop: watch::channel(false).0,
+            before: Default::default(),
             restarting: Default::default(),
         }))
     }
@@ -546,13 +552,33 @@ impl Server {
     /// The new code is sent to nobody, not even to members of the group: knowing the old code is
     /// all they ever proved, and a leaked one is the very reason to change it.
     fn rotate(&self) -> Option<String> {
-        let k = random();
+        *self.before.lock() = Some((Instant::now(), self.main().key));
+        self.set_key(random());
+        log("WARN", "nouveau code : l'ancien est refusé, connexions coupées");
+        self.code()
+    }
+
+    /// Seconds left to take back the last change of code.
+    fn undo(&self) -> u64 {
+        self.before.lock().as_ref().map_or(0, |b| UNDO.saturating_sub(b.0.elapsed().as_secs()))
+    }
+
+    /// The code was changed by mistake: the previous one works again, the new one no longer does.
+    fn unrotate(&self) -> Result<Option<String>> {
+        if self.undo() == 0 {
+            bail!("trop tard : l'ancien code ne peut plus revenir");
+        }
+        let (_, k) = self.before.lock().take().context("aucun ancien code à remettre")?;
+        self.set_key(k);
+        log("WARN", "ancien code remis : le nouveau est refusé, connexions coupées");
+        Ok(self.code())
+    }
+
+    fn set_key(&self, k: [u8; 32]) {
         let _ = write_private(&state_dir().join("server.key"), hex(&k));
         let old = self.main();
         self.doors.lock()[0] = old.with_key(k, old.a.clone());
         self.cut("");
-        log("WARN", "nouveau code : l'ancien est refusé, connexions coupées");
-        self.code()
     }
 
     fn pc(&self, d: &Door) -> Pc {
@@ -706,7 +732,7 @@ impl Server {
         let me = (!local).then_some(door.a.id.as_str());
         let allowed = match h.op.as_str() {
             "stop" | "decide" => local,
-            "status" | "rotate" | "access" | "configure" => local || door.a.admin,
+            "status" | "rotate" | "unrotate" | "access" | "configure" => local || door.a.admin,
             "update" => local || door.a.admin || door.a.terminal,
             _ => true,
         };
@@ -790,6 +816,7 @@ impl Server {
                             access: Access { key: String::new(), ..a.clone() },
                         }).collect()
                     },
+                    undo: self.undo(),
                     me: door.a.id.clone(),
                     started: self.started,
                     clients: self.muxes.lock().iter().filter(|(_, _, m)| !m.is_dead()).map(|(n, _, _)| n.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect(),
@@ -825,6 +852,9 @@ impl Server {
             }
             "rotate" if me == Some("") => json!({"err": "c'est l'accès que tu utilises en ce moment : change ce code sur le PC lui-même"}),
             "rotate" => json!({"code": self.rotate()}),
+            // Whoever holds the new code would cut themselves off.
+            "unrotate" if me == Some("") => json!({"err": "à faire sur le PC lui-même"}),
+            "unrotate" => self.unrotate().map(|c| json!({ "code": c })).unwrap_or_else(|e| json!({ "err": format!("{e:#}") })),
             "access" => self.access(&h.cmd, me).unwrap_or_else(|e| json!({ "err": format!("{e:#}") })),
             "configure" => self.configure(&h.cmd, me).unwrap_or_else(|e| json!({ "err": format!("{e:#}") })),
             "decide" => {
@@ -1179,6 +1209,8 @@ pub struct Status {
     pub accesses: Vec<AccessInfo>,
     /// Access used by whoever asked (empty = the main code).
     pub me: String,
+    /// Seconds left to put the previous main code back.
+    pub undo: u64,
     pub started: u64,
     pub clients: Vec<String>,
     pub pcs: Vec<Pc>,

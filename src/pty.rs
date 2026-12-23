@@ -388,10 +388,15 @@ mod tests {
             let ended = Arc::new(AtomicBool::new(false));
             let e2 = ended.clone();
             OLD.store(old, Relaxed);
-            let s = Session::start(1, &["cmd.exe".into()], std::path::Path::new("C:\\"), 90, 25, move || e2.store(true, Relaxed)).unwrap();
-            let text = || String::from_utf8_lossy(&s.join().0).to_string();
+            let s = Session::start(1, &["cmd.exe".into()], std::path::Path::new("C:\\"), 190, 25, move || e2.store(true, Relaxed)).unwrap();
+            // As shown: the raw output has escape codes anywhere, even inside a word.
+            let text = || {
+                let mut p = crate::ui::term::new_parser(30, 200);
+                p.process(&s.join().0);
+                p.screen().contents()
+            };
             wait("prompt", || text().contains("C:\\>"));
-            s.resize(100, 30);
+            s.resize(200, 30);
             // Not whatever `pclink` is in the current folder or in PATH.
             s.input.send(b"doskey /macros\r".to_vec()).unwrap();
             wait("the pclink command", || text().contains("pclink=\"%PCLINK_EXE%\" $*") || text().contains(&format!("pclink=\"{}\"", std::env::current_exe().unwrap().display())));

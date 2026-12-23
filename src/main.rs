@@ -73,6 +73,7 @@ PARTAGER CE PC
       --max GO       place maximum que les autres peuvent utiliser par dossier
       --lan          réseau local seulement   --join CODE    ajouter ce PC au groupe d'un autre
   pclink code [--new] [--file]    afficher le code / le changer / le mettre dans un TXT (Bureau)
+  pclink code --undo              remettre l'ancien code, dans les 10 minutes après un changement
   pclink stop                     arrêter le partage
 
 PLUSIEURS CODES (chacun ses dossiers et ses droits ; --pc NOM pour un PC que tu gères)
@@ -108,6 +109,21 @@ fn main() {
     };
     rt.shutdown_background();
     std::process::exit(code);
+}
+
+/// Asked only of a person: a script says what it wants. `--yes` skips it.
+fn sure(args: &[String], what: &str) -> bool {
+    if args.iter().any(|a| a == "--yes") || !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return true;
+    }
+    eprint!("{what}\nTape OUI pour confirmer : ");
+    let mut l = String::new();
+    let _ = std::io::stdin().read_line(&mut l);
+    let yes = l.trim().eq_ignore_ascii_case("oui");
+    if !yes {
+        eprintln!("Rien n'a été changé.");
+    }
+    yes
 }
 
 /// An old copy left somewhere must not show an old PC-Link: run the version this PC uses, right here.
@@ -316,7 +332,12 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             rt.block_on(agent::run())?
         }
         "up" => rt.block_on(manage::up())?,
+        "stop" if !sure(rest, "Arrêter le partage ? Les PC connectés perdent leurs disques et leurs terminaux.") => {}
         "stop" => println!("{}", if rt.block_on(manage::stop_server()) { "partage arrêté" } else { "aucun partage en cours" }),
+        "code" if rest.iter().any(|a| a == "--undo") => {
+            println!("{}", rt.block_on(server::local(Head { op: "unrotate".into(), ..Default::default() }))?["code"].as_str().unwrap_or(""));
+        }
+        "code" if rest.iter().any(|a| a == "--new") && !sure(rest, "Changer le code ? L'ancien ne marchera plus : tous les PC qui l'utilisent sont coupés.") => {}
         "code" => {
             let new = rest.iter().any(|a| a == "--new");
             let c = rt.block_on(async {
@@ -349,6 +370,7 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
             return Ok(i32::from(c.is_empty() || c.iter().any(|c| !c.ok && c.name != "Réseau")));
         }
         "install" => println!("{}", manage::install()?),
+        "uninstall" if !sure(rest, "Désinstaller PC-Link ? Le partage et les connexions s'arrêtent.") => {}
         "uninstall" => println!("{}", rt.block_on(manage::uninstall())?),
         "autostart" => {
             match rest.first().map(|s| s.as_str()) {

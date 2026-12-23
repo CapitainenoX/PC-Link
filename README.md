@@ -28,6 +28,17 @@ its next start. `pclink install --check` tells what is in place.
 `Code PC-Link.txt` on the Desktop (also done by itself if copying fails); delete it once used, since
 the code opens that PC.
 
+### Mistakes
+
+Whatever cuts, removes or gives rights is asked first, says what it costs and who is connected, and answers
+*Annuler* by default: turning the terminal off or on, removing a folder, stopping the share, disconnecting a PC,
+pausing an access, turning off the automatic start. What cannot be put back wants the word **OUI** typed: changing or
+deleting a code, forgetting a PC. *Annuler les changements* drops settings that are not applied yet.
+
+And if it was still a mistake: *Remettre l'ancien code* works for 10 minutes after a change (`pclink code --undo`), and
+*Remettre* brings back a forgotten PC while the window is open. In a terminal tab, F8 must be pressed twice.
+From a script nothing is asked; typed by hand, `pclink stop`, `code --new` and `uninstall` ask too (`--yes` skips it).
+
 ### Temporary session
 
 *Session temporaire* (or `pclink temp CODE`) connects a PC only while the window is open. Nothing is

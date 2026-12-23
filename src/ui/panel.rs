@@ -77,13 +77,28 @@ enum Do {
     Folder(Box<Access>, usize),
     FolderLimit(Box<Access>, usize),
     Order(&'static str, String),
-    AskDelete(Box<Access>),
     AskMode,
     SetMode(Mode),
     /// Show the state of a PC (empty = this one).
     Look(String),
     Decide(u64, bool),
     Close,
+    /// Forget the changes made here and not applied.
+    Revert,
+    /// The main code as it was before the last change.
+    OldCode,
+    Quit,
+    /// The user was told what it does and said yes.
+    Sure(Box<Do>),
+}
+
+/// What an action costs, asked before it is done.
+struct Risk {
+    title: String,
+    text: Vec<String>,
+    yes: String,
+    /// Cannot be put back, or cuts people off: « OUI » must be typed.
+    typed: bool,
 }
 
 /// How much the panel shows. Nothing stops working in a lower mode: it is only out of sight.
@@ -204,6 +219,8 @@ struct App {
     looked: Option<(String, Result<Info, String>)>,
     /// Latest published version.
     latest: Option<String>,
+    /// PC just forgotten, (name, code), kept while this window is open in case it was a mistake.
+    forgotten: Option<(String, String)>,
 }
 
 fn onoff(b: bool) -> &'static str {
@@ -233,6 +250,7 @@ impl App {
             look: Default::default(),
             looked: None,
             latest: update::latest(),
+            forgotten: None,
             sel: 0,
             cfg: Config { accesses: vec![], ..Config::load().unwrap_or_default() },
             show: false,
@@ -359,7 +377,7 @@ impl App {
         if !main {
             items.push(it(if a.paused { "Réactiver" } else { "Mettre en pause" }, if a.paused { "" } else { "coupe l'accès sans le supprimer" }, Do::Save(Box::new(Access { paused: !a.paused, ..a.clone() }))));
             items.push(it("Changer son code", "l'ancien est refusé tout de suite", Do::Order("rotate", id.into())));
-            items.push(it("Supprimer cet accès", "", Do::AskDelete(b(&a))));
+            items.push(it("Supprimer cet accès", "", Do::Order("delete", id.into())));
         }
         items.push(it("Retour", "", Do::Close));
         let mut text = vec![format!("Niveau : {}", a.level())];
@@ -504,6 +522,9 @@ impl App {
                         v.push(it("Mettre le code dans un fichier TXT", "sur le Bureau ; supprime-le ensuite, il ouvre ce PC", Do::FileCode));
                         v.push(it(if self.show { "Cacher le code" } else { "Afficher le code" }, "", Do::ShowCode));
                         v.push(it("Changer le code", "l'ancien est refusé, même pour les PC du groupe", Do::NewCode));
+                        if s.undo > 0 {
+                            v.push(it("Remettre l'ancien code", format!("changé par erreur ? encore {} min", s.undo.div_ceil(60)), Do::OldCode));
+                        }
                     }
                 }
                 v.push(it(format!("{} Terminal", onoff(self.cfg.terminal)), "l'autre PC peut lancer des commandes ici", Do::ToggleTerm));
@@ -524,7 +545,10 @@ impl App {
                 }
                 match (&self.s.server, self.changed()) {
                     (None, _) => v.push(it("Démarrer", "continue même si tu fermes cette fenêtre", Do::Start)),
-                    (Some(_), true) => v.push(it("Appliquer les changements", "tout de suite, les terminaux restent ouverts", Do::Start)),
+                    (Some(_), true) => {
+                        v.push(it("Appliquer les changements", if self.s.server.as_ref().is_some_and(|s| s.cfg.route == self.cfg.route && s.cfg.join == self.cfg.join) { "tout de suite, les terminaux restent ouverts" } else { "le partage redémarre" }, Do::Start));
+                        v.push(it("Annuler les changements", "revenir à ce qui est actif", Do::Revert));
+                    }
                     _ => {}
                 }
                 if self.s.server.is_some() {
@@ -556,6 +580,9 @@ impl App {
                     for (i, p) in l.pcs.iter().enumerate().filter(|_| l.online && l.pcs.len() > 1) {
                         v.push(it(format!("   {} {}", if i + 1 == l.pcs.len() { "└" } else { "├" }, p.name), what(p), if p.terminal { Do::Terminal(p.name.clone()) } else { Do::Link(l.id.clone()) }));
                     }
+                }
+                if let Some((name, code)) = self.forgotten.as_ref().filter(|f| !self.s.agent.links.iter().any(|l| l.code == f.1)) {
+                    v.push(it(format!("Remettre {name}"), "oublié par erreur ?", Do::Connect(code.clone())));
                 }
                 v.push(it("[+] Ajouter un PC avec son code", "gardé, se reconnecte tout seul", Do::AddCode));
                 v.push(it("[+] Session temporaire", "jusqu'à la fermeture de cette fenêtre", Do::AddTemp));
@@ -619,9 +646,124 @@ impl App {
 
     // -------------------------------------------------------- actions
 
+    /// Nothing that cuts, removes or gives rights happens on a single key.
+    fn risk(&self, a: &Do) -> Option<Risk> {
+        let risk = |title: &str, text: Vec<String>, yes: &str, typed: bool| Some(Risk { title: title.into(), text, yes: yes.into(), typed });
+        let cut_off = || match self.s.server.as_ref().map(|s| &s.clients[..]) {
+            None | Some([]) => "Personne n'est connecté en ce moment.".to_string(),
+            Some(c) => format!("Connecté(s) en ce moment : {}.", c.join(", ")),
+        };
+        let link = |id: &String| self.s.agent.links.iter().find(|l| l.id == *id);
+        match a {
+            Do::NewCode => risk("Changer le code de ce PC ?", vec!["L'ancien code ne marchera plus : tous les PC qui l'utilisent sont coupés, et il faudra leur donner le nouveau.".into(), cut_off(), "Tu pourras remettre l'ancien pendant 10 minutes, sur ce PC.".into()], "", true),
+            Do::OldCode => risk("Remettre l'ancien code ?", vec!["Le nouveau code ne marchera plus. Les PC qui ont l'ancien se reconnectent tout seuls.".into(), "Ne le fais pas si tu as changé le code parce que quelqu'un l'avait.".into()], "Remettre l'ancien code", false),
+            Do::Stop => risk("Arrêter le partage ?", vec!["Les autres PC perdent les disques et les terminaux de ce PC, avec ce qui tourne dans les terminaux ouverts par PC-Link.".into(), cut_off(), "Si tu es à distance, tu ne pourras pas le redémarrer d'ici. Le code reste le même.".into()], "Arrêter", false),
+            Do::Start if self.s.server.is_some() => {
+                let (loss, all) = self.changes();
+                if loss { risk("Appliquer ces changements ?", all, "Appliquer", false) } else { None }
+            }
+            Do::Disconnect(id) => {
+                let l = link(id)?;
+                let d: Vec<String> = l.drives.iter().filter_map(|d| d.letter).map(|c| format!("{c}:")).collect();
+                risk(&format!("Déconnecter {} ?", l.name), vec![if d.is_empty() { "Ce PC ne sera plus accessible d'ici tant que tu ne le reconnectes pas.".into() } else { format!("Le(s) disque(s) {} disparaissent : enregistre d'abord les fichiers ouverts dessus.", d.join(" ")) }, "Son code est gardé : « Connecter » le fait revenir.".into()], "Déconnecter", false)
+            }
+            Do::Forget(id) => {
+                let l = link(id)?;
+                risk(&format!("Oublier {} ?", l.name), vec!["Son code est effacé de ce PC et ses disques sont retirés. Pour y revenir, il faudra de nouveau son code.".into(), "Si tu ne l'as pas ailleurs, copie-le d'abord.".into()], "", true)
+            }
+            Do::Order("rotate", id) => risk(&format!("Changer le code de « {} » ?", self.access(id)?.name), vec!["L'ancien est refusé tout de suite, et ne peut pas revenir : il faudra donner le nouveau à la personne.".into()], "", true),
+            Do::Order("delete", id) => risk(&format!("Supprimer « {} » ?", self.access(id)?.name), vec!["Son code cesse de marcher et ses connexions sont coupées tout de suite. Ce code ne pourra pas revenir.".into(), "Pour couper seulement un moment : « Mettre en pause ».".into()], "", true),
+            Do::Save(n) => {
+                let o = if n.id.is_empty() && !n.name.is_empty() { return None } else { self.access(&n.id)? };
+                let who = if n.id.is_empty() { "le code principal".to_string() } else { format!("« {} »", n.name) };
+                let mut t = vec![];
+                if o.terminal && !n.terminal {
+                    t.push("Plus de terminal : plus de commandes ni de programmes lancés à distance avec ce code.".to_string());
+                }
+                if !o.terminal && n.terminal {
+                    t.push("Terminal activé : ce code pourra lancer n'importe quelle commande avec ton compte Windows.".into());
+                }
+                if o.admin && !n.admin {
+                    t.push("Plus de gestion : ce code ne pourra plus régler PC-Link à distance.".into());
+                }
+                if !o.paused && n.paused {
+                    t.push("En pause : ses connexions sont coupées jusqu'à ce que tu le réactives.".into());
+                }
+                t.extend(o.shares.iter().filter(|d| !n.shares.contains(d)).map(|d| format!("Dossier retiré : {} (rien n'est effacé dedans).", cut_left(d, 40))));
+                if t.is_empty() { None } else { risk(&format!("Modifier {who} ?"), t, "Oui, modifier", false) }
+            }
+            Do::Auto if self.s.auto => risk("Désactiver le démarrage automatique ?", vec!["Après un redémarrage de ce PC, il ne sera plus joignable et tes disques ne reviendront pas, tant que PC-Link n'est pas rouvert à la main.".into()], "Désactiver", false),
+            Do::ClaudeOff => risk("Retirer le réglage de Claude ?", vec!["Claude te redemandera ton accord à chaque commande sur tes PC.".into()], "Retirer", false),
+            Do::Quit => {
+                let mut t = vec![];
+                if !self.held.is_empty() {
+                    t.push("Une session temporaire est ouverte : elle se ferme avec cette fenêtre, et ses disques sont retirés.".to_string());
+                }
+                if self.changed() {
+                    t.push("Des changements du partage ne sont pas appliqués : ils seront perdus.".into());
+                }
+                if t.is_empty() { None } else { risk("Fermer PC-Link ?", t, "Fermer", false) }
+            }
+            _ => None,
+        }
+    }
+
+    /// What « Appliquer » would do, and whether something is lost or opened by it.
+    fn changes(&self) -> (bool, Vec<String>) {
+        let Some(old) = self.s.server.as_ref().map(|s| &s.cfg) else { return (false, vec![]) };
+        let (new, mut loss, mut v) = (&self.cfg, false, vec![]);
+        if old.terminal != new.terminal {
+            loss = true;
+            v.push(if new.terminal { "Terminal ACTIVÉ : les autres PC pourront lancer n'importe quelle commande ici.".to_string() } else { "Terminal DÉSACTIVÉ : plus de commandes ni de terminaux sur ce PC à distance.".into() });
+        }
+        for d in old.shares.iter().filter(|d| !new.shares.contains(d)) {
+            loss = true;
+            v.push(format!("Dossier retiré : {} (rien n'est effacé dedans).", cut_left(d, 40)));
+        }
+        for d in new.shares.iter().filter(|d| !old.shares.contains(d)) {
+            v.push(format!("Dossier ajouté : {}", cut_left(d, 40)));
+        }
+        if old.route != new.route || old.join != new.join {
+            loss = true;
+            v.push(format!("Connexion : {}. Le partage redémarre, les terminaux ouverts se ferment et les autres PC peuvent avoir besoin d'un nouveau code.", self.route()));
+        }
+        if self.s.server.as_ref().is_some_and(|s| s.version != VERSION) && !v.is_empty() {
+            loss = true;
+            v.push("Le partage passe à cette version de PC-Link : il redémarre, les terminaux ouverts se ferment.".into());
+        }
+        (loss, v)
+    }
+
     fn act(&mut self, a: Do) -> bool {
+        let Some(r) = self.risk(&a) else { return self.run(a) };
+        // The key or the double click that brought this must not answer it (« OUI » is not typed by accident).
+        self.guard = (!r.typed).then(Instant::now);
+        self.pop = Some(if r.typed {
+            Pop::Input { title: r.title, hint: format!("{}\n \nTape OUI pour confirmer, Échap pour annuler.", r.text.join("\n")), input: Input::default(), act: Do::Sure(Box::new(a)) }
+        } else {
+            Pop::Menu { title: r.title, text: r.text, items: vec![it("Annuler", "ne rien changer", Do::Close), it(r.yes, "", Do::Sure(Box::new(a)))], sel: 0 }
+        });
+        false
+    }
+
+    fn run(&mut self, a: Do) -> bool {
         match a {
             Do::Close => self.pop = None,
+            Do::Sure(a) => {
+                self.pop = None;
+                return self.run(*a);
+            }
+            Do::Quit => return true,
+            Do::Revert => {
+                if let Some(s) = &self.s.server {
+                    self.cfg = s.cfg.clone();
+                    self.say("Rien n'a été changé", true);
+                }
+            }
+            Do::OldCode => self.job("retour à l'ancien code", async {
+                server::local(Head { op: "unrotate".into(), ..Default::default() }).await?;
+                Ok("Ancien code remis : les PC qui l'avaient se reconnectent".into())
+            }),
             Do::Page(p) => self.goto(p),
             Do::Terminal(p) => self.go = Some(p),
             Do::CopyCode => {
@@ -639,7 +781,7 @@ impl App {
                 let v = server::local(Head { op: "rotate".into(), ..Default::default() }).await?;
                 let c = v["code"].as_str().unwrap_or("").to_string();
                 let _ = std::fs::remove_file(manage::code_file()); // the old code in it is dead
-                Ok(if copy(&c) { "Nouveau code actif et copié. L'ancien ne marche plus" } else { "Nouveau code actif. L'ancien ne marche plus" }.into())
+                Ok(if copy(&c) { "Nouveau code actif et copié. Une erreur ? L'ancien peut revenir pendant 10 minutes" } else { "Nouveau code actif. Une erreur ? L'ancien peut revenir pendant 10 minutes" }.into())
             }),
             Do::ToggleTerm => self.cfg.terminal = !self.cfg.terminal,
             Do::Disk(i) => {
@@ -709,6 +851,7 @@ impl App {
             }
             Do::Connect(code) => {
                 self.pop = None;
+                self.forgotten.take_if(|f| f.1 == code);
                 self.goto(2);
                 self.agent("connexion", "Connexion lancée", true, Req { op: "add".into(), code, drives: true, ..Default::default() });
             }
@@ -718,7 +861,8 @@ impl App {
             }
             Do::Forget(id) => {
                 self.pop = None;
-                self.agent("suppression", "PC oublié", false, Req { op: "forget".into(), pc: id, ..Default::default() });
+                self.forgotten = self.s.agent.links.iter().find(|l| l.id == id).map(|l| (l.name.clone(), l.code.clone()));
+                self.agent("suppression", "PC oublié. Une erreur ? « Remettre » est dans Mes PC tant que cette fenêtre est ouverte", false, Req { op: "forget".into(), pc: id, ..Default::default() });
             }
             Do::AskUpdate(pc) => {
                 let open = self.s.agent.links.iter().flat_map(|l| &l.pcs).find(|p| p.name == pc).map_or(0, |p| p.terms.iter().filter(|t| !t.foreign).count());
@@ -726,7 +870,7 @@ impl App {
                 if open > 0 {
                     text.push(format!("Attention : {open} terminal(aux) ouvert(s) avec PC-Link là-bas vont se fermer, avec ce qui tourne dedans."));
                 }
-                self.pop = Some(Pop::Menu { title: "Mise à jour à distance".into(), text, items: vec![it("Mettre à jour maintenant", "", Do::UpdatePc(pc)), it("Annuler", "", Do::Close)], sel: 0 });
+                self.pop = Some(Pop::Menu { title: "Mise à jour à distance".into(), text, items: vec![it("Mettre à jour maintenant", "", Do::UpdatePc(pc)), it("Annuler", "", Do::Close)], sel: usize::from(open > 0) });
             }
             Do::UpdatePc(pc) => {
                 self.pop = None;
@@ -793,6 +937,7 @@ impl App {
             Do::NewLevel(name, files, terminal, admin) => {
                 let a = Access { name, terminal, admin, ..Default::default() };
                 if files { return self.act(Do::NewFolder(Box::new(a))) }
+                if admin { return self.act(Do::AskAdmin(Box::new(Access { admin: false, ..a }))) }
                 self.save_access(a);
             }
             Do::NewFolder(a) | Do::AddFolder(a) => self.pop = Some(Pop::Input { title: format!("Dossier pour {}", if a.name.is_empty() { "le code principal" } else { &a.name }), hint: format!("Chemin sur {} : un dossier (D:\\projets) ou un disque entier (E:\\).", self.target().unwrap_or("ce PC".into())), input: Input::default(), act: Do::AddFolder(a) }),
@@ -802,7 +947,7 @@ impl App {
                 self.pop = Some(Pop::Menu {
                     title: "Gestion complète".into(),
                     text: vec!["Ce code pourra créer, voir et couper tous les accès de ce PC, choisir les dossiers partagés, activer le terminal et mettre PC-Link à jour.".into(), String::new(), "Autant dire : le contrôle total. Réserve-le à toi-même.".into()],
-                    items: vec![it("Donner la gestion complète", "", Do::Save(yes)), it("Annuler", "", Do::Access(a.id.clone()))],
+                    items: vec![it("Donner la gestion complète", "", Do::Save(yes)), it("Annuler", "", if a.id.is_empty() && !a.name.is_empty() { Do::Close } else { Do::Access(a.id.clone()) })],
                     sel: 1,
                 });
             }
@@ -827,7 +972,6 @@ impl App {
                 let cmd = serde_json::json!({ "do": what, "access": Access { id, ..Default::default() } }).to_string();
                 self.order("enregistrement", "access", cmd, if what == "delete" { format!("Accès « {name} » supprimé") } else { format!("Nouveau code pour « {name} »") });
             }
-            Do::AskDelete(a) => self.pop = Some(Pop::Menu { title: format!("Supprimer « {} » ?", a.name), text: vec!["Son code cesse de marcher et ses connexions sont coupées tout de suite.".into()], items: vec![it("Annuler", "", Do::Access(a.id.clone())), it("Supprimer", "", Do::Order("delete", a.id.clone()))], sel: 0 }),
             Do::Decide(id, yes) => {
                 self.pop = None;
                 self.job("réponse", async move {
@@ -994,6 +1138,13 @@ impl App {
     fn submit(&mut self, act: Do, v: String) {
         let v = v.trim().trim_matches('"').to_string();
         match act {
+            Do::Sure(a) => {
+                if v.eq_ignore_ascii_case("oui") {
+                    self.run(*a);
+                } else {
+                    self.say("Rien n'a été changé", true);
+                }
+            }
             Do::AddDisk => {
                 if std::path::Path::new(&v).is_dir() {
                     if !self.cfg.shares.contains(&v) {
@@ -1173,7 +1324,8 @@ impl App {
                         title: "Demande de code".into(),
                         text: vec![format!("{} demande le code de ce PC.", a.name), String::new(), format!("Nombre :  {}", spaced(&a.number)), String::new(), "Vérifie que l'autre écran affiche le même nombre.".into()],
                         items: vec![it("C'est le même : envoyer le code", "", Do::Decide(a.id, true)), it("Refuser", "", Do::Decide(a.id, false))],
-                        sel: 0,
+                        // Sending a code by accident is worse than refusing it by accident.
+                        sel: 1,
                     });
                 }
             }
@@ -1312,14 +1464,14 @@ impl App {
         let shown = self.mode.pages();
         let turn = |p: usize, d: usize| shown[(shown.iter().position(|x| *x == p).unwrap_or(0) + d) % shown.len()];
         match code {
-            KeyCode::Char('q') => return true,
+            KeyCode::Char('q') => return self.act(Do::Quit),
             KeyCode::Char('c' | 'C') => self.copy_code(),
             KeyCode::F(2) if self.mode > Mode::Simple => {
                 self.dash = self.page != 0 || !self.dash;
                 self.goto(0);
             }
             KeyCode::Esc if self.page == 0 && self.dash => self.dash = false,
-            KeyCode::Esc if self.page == 0 => return true,
+            KeyCode::Esc if self.page == 0 => return self.act(Do::Quit),
             KeyCode::Esc => self.goto(0),
             KeyCode::Left | KeyCode::BackTab => self.goto(turn(self.page, shown.len() - 1)),
             KeyCode::Right | KeyCode::Tab => self.goto(turn(self.page, 1)),
@@ -1343,6 +1495,9 @@ impl App {
     }
 
     fn click(&mut self, x: u16, y: u16) -> bool {
+        if self.pop.is_some() && self.guard.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+            return false;
+        }
         let Some((_, side, i)) = self.hits.iter().rev().find(|(r, _, _)| r.contains((x, y).into())).copied() else { return false };
         if let Some(Pop::Menu { items, .. }) = &self.pop {
             let a = items.get(i).map(|i| i.act.clone());
@@ -1616,7 +1771,7 @@ impl App {
             None => {}
             Some(Pop::Input { title, hint, input, .. }) => {
                 let w = 76.min(f.area().width);
-                let h = wrap(hint, w as usize - 4);
+                let h: Vec<String> = hint.lines().flat_map(|l| wrap(l, w as usize - 4)).collect();
                 let r = window(f, w, h.len() as u16 + 6, title);
                 for (i, l) in h.iter().enumerate() {
                     text(f, Rect { y: r.y + 1 + i as u16, ..r }, l.clone());
@@ -2100,5 +2255,78 @@ mod tests {
         a.pop = Some(Pop::Input { title: "".into(), hint: "".into(), input: Input::default(), act: Do::AddCode });
         press(&mut a, KeyCode::Char('c'));
         assert!(matches!(&a.pop, Some(Pop::Input { input, .. }) if input.value == "c"));
+    }
+
+    /// One key pressed by mistake, or a few, never cuts, removes or opens anything.
+    #[test]
+    fn risky_actions_ask_first() {
+        let (_rt, mut a) = app();
+        a.on(Msg::Snap(Box::new(sample())));
+        a.s.agent.links[0].code = "pcl2_x".into();
+        let acc = |id: &str, t: bool| Access { id: id.into(), name: if id.is_empty() { "".into() } else { "Paul".into() }, terminal: t, shares: vec!["D:\\a".into()], ..Default::default() };
+        a.s.server = Some(Status {
+            code: "pcl2_moi".into(),
+            version: VERSION.into(),
+            clients: vec!["BUREAU".into()],
+            cfg: Config { terminal: true, shares: vec!["D:\\a".into()], ..Default::default() },
+            accesses: vec![server::AccessInfo { access: acc("1", true), ..Default::default() }],
+            ..Default::default()
+        });
+        a.s.auto = true;
+        a.cfg = a.s.server.as_ref().unwrap().cfg.clone();
+        a.cfg.terminal = false; // the terminal switched off by mistake
+        let l = || "x".to_string();
+        let save = |x: Access| Do::Save(Box::new(x));
+        let risky = [
+            Do::NewCode, Do::OldCode, Do::Stop, Do::Start, Do::Disconnect(l()), Do::Forget(l()), Do::Auto, Do::ClaudeOff, Do::Quit,
+            Do::Order("rotate", "1".into()), Do::Order("delete", "1".into()),
+            save(acc("1", false)), save(Access { paused: true, ..acc("1", true) }), save(Access { shares: vec![], ..acc("1", true) }), save(acc("", false)),
+        ];
+        for d in risky {
+            for (w, h) in [(120, 32), (80, 25), (60, 20)] {
+                assert!(!a.act(d.clone()) && a.busy.is_none(), "{d:?} done at once");
+                let s = render(&mut a, w, h).join("\n");
+                assert!(s.contains("Annuler") || s.contains("OUI"), "{d:?} {w}x{h}\n{s}");
+                // The same key again, held down or tapped: nothing.
+                for _ in 0..4 {
+                    a.enter = None;
+                    assert!(!press(&mut a, KeyCode::Enter) && a.busy.is_none(), "{d:?}");
+                }
+                a.guard = None;
+                a.enter = None;
+                assert!(!press(&mut a, KeyCode::Enter) && a.busy.is_none() && a.pop.is_none(), "{d:?}: the first answer must be no");
+            }
+        }
+        // A wrong word is a no, « oui » in any case is a yes.
+        for (word, yes) in [("non", false), ("o", false), ("Oui", true)] {
+            a.act(Do::Forget(l()));
+            word.chars().for_each(|c| { press(&mut a, KeyCode::Char(c)); });
+            a.enter = None;
+            press(&mut a, KeyCode::Enter);
+            assert_eq!(a.forgotten.is_some(), yes, "{word}");
+        }
+        // Forgotten by mistake after all: it can come back.
+        a.busy = None;
+        a.s.agent.links.clear();
+        a.goto(2);
+        assert!(a.items().iter().any(|i| i.label == "Remettre WIN7" && i.act == Do::Connect("pcl2_x".into())));
+        // What « Appliquer » will do is spelled out, and can be dropped.
+        a.act(Do::Start);
+        assert!(render(&mut a, 120, 32).join("\n").contains("Terminal DÉSACTIVÉ"));
+        a.pop = None;
+        a.goto(1);
+        assert!(a.items().iter().any(|i| i.act == Do::Revert));
+        a.act(Do::Revert);
+        assert!(a.cfg.terminal && !a.changed());
+        // Adding a folder loses nothing: no question. Neither does closing the window then.
+        a.cfg.shares.push("D:\\b".into());
+        assert!(a.risk(&Do::Start).is_none());
+        a.act(Do::Revert);
+        assert!(a.act(Do::Quit));
+        // An access is created without asking, and the code changed a moment ago can come back.
+        assert!(a.risk(&save(Access { id: "".into(), ..acc("1", true) })).is_none());
+        assert!(!a.items().iter().any(|i| i.act == Do::OldCode));
+        a.s.server.as_mut().unwrap().undo = 61;
+        assert!(a.items().iter().any(|i| i.act == Do::OldCode && i.detail.contains("2 min")));
     }
 }

@@ -65,6 +65,8 @@ struct App {
     hits: Vec<(u16, u16)>,
     /// Just closed: the other PC may still list them for a moment.
     closed: Vec<(String, u64)>,
+    /// Tab whose closing was asked once.
+    closing: Option<(u64, Instant)>,
 }
 
 /// Life of one tab: attach, replay after a cut, stop when the shell ends.
@@ -304,6 +306,13 @@ impl App {
                     let m = format!("« {} » a été ouvert sur {} : ferme-le avec sa propre commande (stop, exit…)", cut(&t.title, 30), t.pc);
                     self.say(m);
                 } else if let Some(t) = self.tabs.get(self.cur) {
+                    // It stops what runs in it, a game server for instance: once is not enough.
+                    let key = t.key;
+                    if !self.closing.take().is_some_and(|(k, at)| k == key && at.elapsed() < Duration::from_secs(5)) {
+                        let m = format!("Fermer « {} » arrête ce qui tourne dedans : F8 encore une fois pour confirmer", cut(&t.title, 24));
+                        self.closing = Some((key, Instant::now()));
+                        return { self.say(m); false };
+                    }
                     let (pc, id) = (t.pc.clone(), t.id);
                     self.rt.spawn(async move {
                         if let Ok(s) = agent::open(&pc, Head { op: "kill".into(), id, ..Default::default() }).await {
@@ -403,6 +412,7 @@ pub fn run(rt: &Handle, tui: &mut Tui, pc: &str, start: Option<Start>) -> Result
         note: None,
         hits: vec![],
         closed: vec![],
+        closing: None,
     };
     let poll = rt.spawn(async move {
         let mut wait = 60;
@@ -572,7 +582,7 @@ mod tests {
         }
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (ev, mut rx) = unbounded_channel();
-        let mut a = App { rt: rt.handle().clone(), ev, tabs: vec![], cur: 0, next: 0, size: (110, 28), state: Default::default(), asked: false, want: String::new(), start: None, menu: None, note: None, hits: vec![], closed: vec![] };
+        let mut a = App { rt: rt.handle().clone(), ev, tabs: vec![], cur: 0, next: 0, size: (110, 28), state: Default::default(), asked: false, want: String::new(), start: None, menu: None, note: None, hits: vec![], closed: vec![], closing: None };
         let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
         let mut until = |a: &mut App, what: &str, ok: &dyn Fn(&App, &str) -> bool| {
             let t0 = Instant::now();
@@ -600,6 +610,8 @@ mod tests {
         until(&mut a, "second tab", &|a, _| a.tabs.iter().filter(|t| !t.foreign && t.id > 0).count() == 2);
         for _ in 0..2 {
             let n = a.tabs.len();
+            a.key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
+            until(&mut a, "asks first", &|a, s| a.tabs.len() == n && s.contains("F8 encore"));
             a.key(KeyEvent::new(KeyCode::F(8), KeyModifiers::NONE));
             until(&mut a, "closed", &|a, _| a.tabs.len() < n);
             // It must not come back while the other PC's list catches up.
