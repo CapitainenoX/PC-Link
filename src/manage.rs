@@ -471,6 +471,7 @@ pub async fn uninstall() -> Result<String> {
         }
         reg::delete_tree(&reg::uninstall());
         reg::delete_tree(&reg::app());
+        explorer_menu(&[]);
         let _ = std::fs::remove_file(start_menu());
         if let Some(p) = desktop_icon() {
             let _ = std::fs::remove_file(p);
@@ -491,6 +492,50 @@ pub async fn uninstall() -> Result<String> {
         let _ = std::fs::remove_dir(install_dir());
     }
     Ok("PC-Link est désinstallé. Tes codes restent dans le dossier .pclink de ton profil.".into())
+}
+
+// ------------------------------------------------------------------ right-click in Explorer
+
+/// Files that can be run on the PC they are on.
+pub const RUNNABLE: [&str; 6] = ["bat", "cmd", "exe", "ps1", "py", "jar"];
+
+/// « Exécuter avec PC-Link » on programs and « Ouvrir un terminal ici » on folders, on these drives only.
+pub fn explorer_menu(letters: &[char]) {
+    // A test profile must not touch the real settings.
+    if std::env::var_os("PCLINK_HOME").is_some() && std::env::var_os("PCLINK_REG").is_none() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        static LAST: parking_lot::Mutex<Option<String>> = parking_lot::Mutex::new(None);
+        let only = letters.iter().map(|l| format!("System.ItemPathDisplay:~<\"{l}:\\\"")).collect::<Vec<_>>().join(" OR ");
+        let mut last = LAST.lock();
+        if last.as_ref() == Some(&only) {
+            return;
+        }
+        let r = (|| -> Result<()> {
+            let exe = background_exe()?.to_string_lossy().to_string();
+            for (key, label) in RUNNABLE.iter().map(|e| (format!(r"SystemFileAssociations\.{e}"), "Exécuter avec PC-Link")).chain([("Directory".into(), "Ouvrir un terminal PC-Link ici")]) {
+                let k = reg::verb(&key);
+                if only.is_empty() {
+                    reg::delete_tree(&k);
+                    continue;
+                }
+                // The limit first: the entry never shows on this PC's own files, not even for an instant.
+                for (n, v) in [("AppliesTo", only.as_str()), ("MultiSelectModel", "Single"), ("Icon", &exe), ("MUIVerb", label)] {
+                    reg::set(&k, n, v, false)?;
+                }
+                reg::set(&format!(r"{k}\command"), "", &format!("\"{exe}\" open \"%1\""), false)?;
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(()) => *last = Some(only),
+            Err(e) => log("client", "WARN", &format!("clic droit de l'explorateur : {e:#}")),
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = letters;
 }
 
 // ------------------------------------------------------------------ automatic start
@@ -558,6 +603,9 @@ mod reg {
     }
     pub fn app() -> String {
         base(r"Software\Microsoft\Windows\CurrentVersion\App Paths\pclink.exe")
+    }
+    pub fn verb(class: &str) -> String {
+        base(&format!(r"Software\Classes\{class}\shell\PC-Link"))
     }
     fn w(s: &str) -> Vec<u16> {
         s.encode_utf16().chain([0]).collect()

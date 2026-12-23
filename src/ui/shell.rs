@@ -23,6 +23,17 @@ enum In {
     Size(u16, u16),
 }
 
+/// How a new terminal starts.
+#[derive(Clone, Default)]
+pub struct Start {
+    pub pc: String,
+    pub shell: String,
+    /// Folder of this PC on a mounted drive: the terminal opens in the same one over there.
+    pub folder: String,
+    /// Typed once the shell is ready.
+    pub line: String,
+}
+
 struct Tab {
     key: u64,
     pc: String,
@@ -34,6 +45,8 @@ struct Tab {
     /// Was already open on that PC; read only once its tab is shown.
     foreign: bool,
     waiting: Option<UnboundedReceiver<In>>,
+    /// To type as soon as the shell shows something.
+    line: String,
 }
 
 struct App {
@@ -46,6 +59,7 @@ struct App {
     state: agent::State,
     asked: bool,
     want: String,
+    start: Option<Start>,
     menu: Option<(Vec<(String, String)>, usize)>,
     note: Option<(Instant, String)>,
     hits: Vec<(u16, u16)>,
@@ -54,10 +68,11 @@ struct App {
 }
 
 /// Life of one tab: attach, replay after a cut, stop when the shell ends.
-async fn link(key: u64, pc: String, mut id: u64, shell: String, mut size: (u16, u16), mut rx: UnboundedReceiver<In>, ev: UnboundedSender<Ev>) {
+async fn link(key: u64, pc: String, mut id: u64, start: Start, mut size: (u16, u16), mut rx: UnboundedReceiver<In>, ev: UnboundedSender<Ev>) {
     loop {
-        let h = Head { op: "pty".into(), id, shell: shell.clone(), cols: size.0, rows: size.1, ..Default::default() };
-        match agent::open(&pc, h).await {
+        let h = Head { op: "pty".into(), id, shell: start.shell.clone(), cols: size.0, rows: size.1, ..Default::default() };
+        let s = if id == 0 && !start.folder.is_empty() { agent::open_from(&start.folder, "", h).await } else { agent::open(&pc, h).await };
+        match s {
             Ok(s) => {
                 let (rd, mut wr) = tokio::io::split(s);
                 let mut f = frames(rd);
@@ -109,15 +124,16 @@ async fn link(key: u64, pc: String, mut id: u64, shell: String, mut size: (u16, 
 }
 
 impl App {
-    fn open(&mut self, pc: &str, id: u64, title: &str, shell: &str) {
+    fn open(&mut self, pc: &str, id: u64, title: &str, start: Start) {
         self.next += 1;
         let (tx, rx) = unbounded_channel();
         let foreign = id >= crate::console::BASE;
         let mut waiting = Some(rx);
+        let line = start.line.clone();
         if !foreign {
-            self.rt.spawn(link(self.next, pc.into(), id, shell.into(), self.size, waiting.take().unwrap(), self.ev.clone()));
+            self.rt.spawn(link(self.next, pc.into(), id, start, self.size, waiting.take().unwrap(), self.ev.clone()));
         }
-        self.tabs.push(Tab { key: self.next, pc: pc.into(), id, title: title.into(), parser: term::new_parser(self.size.1, self.size.0), tx, lost: None, foreign, waiting });
+        self.tabs.push(Tab { key: self.next, pc: pc.into(), id, title: title.into(), parser: term::new_parser(self.size.1, self.size.0), tx, lost: None, foreign, waiting, line });
         if id == 0 {
             self.cur = self.tabs.len() - 1;
         }
@@ -127,7 +143,7 @@ impl App {
     fn wake(&mut self) {
         if let Some(t) = self.tabs.get_mut(self.cur) {
             if let Some(rx) = t.waiting.take() {
-                self.rt.spawn(link(t.key, t.pc.clone(), t.id, String::new(), self.size, rx, self.ev.clone()));
+                self.rt.spawn(link(t.key, t.pc.clone(), t.id, Start::default(), self.size, rx, self.ev.clone()));
             }
         }
     }
@@ -140,7 +156,7 @@ impl App {
         let pcs = self.pcs();
         let pc = self.tabs.get(self.cur).map(|t| t.pc.clone()).or_else(|| pcs.iter().find(|p| p.name.eq_ignore_ascii_case(&self.want)).or(pcs.first()).map(|p| p.name.clone()));
         match pc {
-            Some(p) => self.open(&p, 0, "terminal", ""),
+            Some(p) => self.open(&p, 0, "terminal", Start::default()),
             None => self.say("aucun PC connecté ne partage son terminal"),
         }
     }
@@ -164,6 +180,9 @@ impl App {
                     t.parser.process(&d);
                     if let Some(r) = term::dsr_reply(&d, t.parser.screen()) {
                         let _ = t.tx.send(In::Data(r));
+                    }
+                    if !t.line.is_empty() && !t.parser.screen().contents().trim().is_empty() {
+                        let _ = t.tx.send(In::Data(format!("{}\r", std::mem::take(&mut t.line)).into_bytes()));
                     }
                 }
             }
@@ -209,12 +228,15 @@ impl App {
                     }
                     for (pc, t) in list {
                         if !self.tabs.iter().any(|x| x.id == t.id && x.pc == pc) && !self.closed.contains(&(pc.clone(), t.id)) {
-                            self.open(&pc, t.id, &t.title, "");
+                            self.open(&pc, t.id, &t.title, Start::default());
                         }
                     }
                 }
                 if !self.asked && !self.pcs().is_empty() && (self.want.is_empty() || self.pcs().iter().any(|p| p.name.eq_ignore_ascii_case(&self.want))) {
                     self.asked = true;
+                    if let Some(s) = self.start.take() {
+                        return self.open(&s.pc.clone(), 0, "terminal", s);
+                    }
                     match self.tabs.iter().position(|t| !t.foreign && (self.want.is_empty() || t.pc.eq_ignore_ascii_case(&self.want))) {
                         Some(i) => self.cur = i,
                         None => self.new_on_current(),
@@ -257,7 +279,7 @@ impl App {
                 KeyCode::Enter => {
                     let (pc, shell) = items[*i].clone();
                     self.menu = None;
-                    self.open(&pc, 0, "terminal", &shell);
+                    self.open(&pc, 0, "terminal", Start { shell, ..Default::default() });
                 }
                 KeyCode::Esc | KeyCode::F(9) => self.menu = None,
                 _ => {}
@@ -362,7 +384,7 @@ impl App {
 }
 
 /// Returns when the user leaves; terminals keep running on their PC.
-pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
+pub fn run(rt: &Handle, tui: &mut Tui, pc: &str, start: Option<Start>) -> Result<()> {
     rt.block_on(agent::ensure())?;
     let (ev, mut from_links) = unbounded_channel();
     let s = tui.t.size()?;
@@ -376,6 +398,7 @@ pub fn run(rt: &Handle, tui: &mut Tui, pc: &str) -> Result<()> {
         state: Default::default(),
         asked: false,
         want: pc.into(),
+        start,
         menu: None,
         note: None,
         hits: vec![],
@@ -549,7 +572,7 @@ mod tests {
         }
         let rt = tokio::runtime::Runtime::new().unwrap();
         let (ev, mut rx) = unbounded_channel();
-        let mut a = App { rt: rt.handle().clone(), ev, tabs: vec![], cur: 0, next: 0, size: (110, 28), state: Default::default(), asked: false, want: String::new(), menu: None, note: None, hits: vec![], closed: vec![] };
+        let mut a = App { rt: rt.handle().clone(), ev, tabs: vec![], cur: 0, next: 0, size: (110, 28), state: Default::default(), asked: false, want: String::new(), start: None, menu: None, note: None, hits: vec![], closed: vec![] };
         let mut t = Terminal::new(TestBackend::new(110, 30)).unwrap();
         let mut until = |a: &mut App, what: &str, ok: &dyn Fn(&App, &str) -> bool| {
             let t0 = Instant::now();

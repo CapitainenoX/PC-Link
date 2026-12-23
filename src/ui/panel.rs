@@ -970,6 +970,27 @@ impl App {
         }
     }
 
+    /// Every code there is to give, whatever the page: this PC's, then the ones of the connected PCs.
+    fn codes(&self) -> Vec<(String, String)> {
+        let mine = self.s.server.iter().filter(|s| !s.code.is_empty()).map(|s| (host_name(), s.code.clone()));
+        mine.chain(self.s.agent.links.iter().filter(|l| !l.code.is_empty()).map(|l| (l.name.clone(), l.code.clone()))).collect()
+    }
+
+    /// The C key.
+    fn copy_code(&mut self) {
+        match &self.codes()[..] {
+            [] => self.say("Aucun code à copier : partage ce PC ou connecte-toi à un autre", true),
+            [(name, code)] => {
+                let ok = copy(code);
+                self.say(if ok { format!("Code de {name} copié") } else { "Copie impossible".into() }, ok);
+            }
+            all => {
+                let items = all.iter().enumerate().map(|(i, (n, c))| it(n.clone(), if i == 0 && self.s.server.is_some() { "ce PC" } else { "" }, Do::CopyText(c.clone()))).chain([it("Retour", "", Do::Close)]).collect();
+                self.pop = Some(Pop::Menu { title: "Copier quel code ?".into(), text: vec!["Il donne accès au PC : envoie-le seulement à quelqu'un de confiance.".into()], items, sel: 0 });
+            }
+        }
+    }
+
     fn submit(&mut self, act: Do, v: String) {
         let v = v.trim().trim_matches('"').to_string();
         match act {
@@ -1249,6 +1270,13 @@ impl App {
                         let a = items[sel].act.clone();
                         return self.act(a);
                     }
+                    // Never instead of an answer to a PC that asks to connect.
+                    KeyCode::Char('c' | 'C') if !matches!(items.first().map(|i| &i.act), Some(Do::Decide(..))) => {
+                        self.copy_code();
+                        if self.pop.is_some() {
+                            return false;
+                        }
+                    }
                     KeyCode::Up => sel = (sel + items.len() - 1) % items.len(),
                     KeyCode::Down | KeyCode::Tab => sel = (sel + 1) % items.len(),
                     _ => {}
@@ -1285,6 +1313,7 @@ impl App {
         let turn = |p: usize, d: usize| shown[(shown.iter().position(|x| *x == p).unwrap_or(0) + d) % shown.len()];
         match code {
             KeyCode::Char('q') => return true,
+            KeyCode::Char('c' | 'C') => self.copy_code(),
             KeyCode::F(2) if self.mode > Mode::Simple => {
                 self.dash = self.page != 0 || !self.dash;
                 self.goto(0);
@@ -1380,8 +1409,8 @@ impl App {
         match &self.pop {
             Some(Pop::Input { .. }) => keys(f, foot, &[("Entrée", "valider"), ("Ctrl+V", "coller"), ("Échap", "annuler")]),
             Some(Pop::Number { .. }) => keys(f, foot, &[("Échap", "cacher")]),
-            _ if self.mode == Mode::Simple => keys(f, foot, &[("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("Q", "fermer")]),
-            _ => keys(f, foot, &[("F2", if self.dash && self.page == 0 { "accueil" } else { "tableau de bord" }), ("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("Échap", "retour"), ("Q", "fermer")]),
+            _ if self.mode == Mode::Simple => keys(f, foot, &[("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("C", "copier le code"), ("Q", "fermer")]),
+            _ => keys(f, foot, &[("F2", if self.dash && self.page == 0 { "accueil" } else { "tableau de bord" }), ("Gauche/Droite", "page"), ("Haut/Bas", "choisir"), ("Entrée", "valider"), ("C", "copier le code"), ("Échap", "retour"), ("Q", "fermer")]),
         }
         self.draw_pop(f);
     }
@@ -1789,7 +1818,7 @@ pub fn run(rt: &Handle, page: usize, temp: Option<String>) -> Result<()> {
         if let Some(pc) = app.go.take() {
             poll.abort();
             app.pop = None;
-            if let Err(e) = super::shell::run(rt, &mut tui, &pc) {
+            if let Err(e) = super::shell::run(rt, &mut tui, &pc, None) {
                 app.say(format!("{e:#}"), false);
             }
             tui.t.clear()?;
@@ -2036,5 +2065,34 @@ mod tests {
             render(&mut a, 80 + (i % 40) as u16, 20 + (i % 15) as u16);
         }
         assert_eq!(a.busy.as_deref(), Some("démarrage"));
+    }
+
+    /// Never copies here: the real clipboard belongs to the user.
+    #[test]
+    fn codes_can_be_copied_from_every_page_and_mode() {
+        let (_rt, mut a) = app();
+        press(&mut a, KeyCode::Char('c'));
+        assert!(a.pop.is_none() && a.note.as_ref().unwrap().1.contains("Aucun code"));
+        for n in ["A", "B"] {
+            a.s.agent.links.push(LinkInfo { name: n.into(), code: format!("pcl2_{n}"), ..Default::default() });
+        }
+        for m in [Mode::Simple, Mode::Medium, Mode::Advanced] {
+            a.mode = m;
+            for p in m.pages() {
+                a.goto(*p);
+                press(&mut a, KeyCode::Char('C'));
+                let Some(Pop::Menu { items, .. }) = a.pop.take() else { panic!("page {p}") };
+                assert_eq!(items[1].act, Do::CopyText("pcl2_B".into()));
+            }
+        }
+        // Someone asks to connect: the key must not take that question away.
+        a.pop = Some(Pop::Menu { title: "".into(), text: vec![], items: vec![it("Oui", "", Do::Decide(1, true))], sel: 0 });
+        a.guard = None;
+        press(&mut a, KeyCode::Char('c'));
+        assert!(matches!(&a.pop, Some(Pop::Menu { items, .. }) if items[0].act == Do::Decide(1, true)));
+        // Typed in a field, it is a letter.
+        a.pop = Some(Pop::Input { title: "".into(), hint: "".into(), input: Input::default(), act: Do::AddCode });
+        press(&mut a, KeyCode::Char('c'));
+        assert!(matches!(&a.pop, Some(Pop::Input { input, .. }) if input.value == "c"));
     }
 }

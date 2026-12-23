@@ -24,7 +24,7 @@ removes it. Installing adds an icon on the Desktop and in the Start menu, and th
 every new terminal. If something later breaks it (a cleaner, another installer), PC-Link repairs itself at
 its next start. `pclink install --check` tells what is in place.
 
-*Copier le code* fills the clipboard. *Mettre le code dans un fichier TXT* writes it to
+**C** copies the code from any page and in every mode; with several PCs it asks which one. *Copier le code* does the same. *Mettre le code dans un fichier TXT* writes it to
 `Code PC-Link.txt` on the Desktop (also done by itself if copying fails); delete it once used, since
 the code opens that PC.
 
@@ -47,11 +47,22 @@ Windows asks once whether PC-Link may use the network: accept, or the PC stays i
 pclink                          the panel
 pclink terminal [PC]            tabs of terminals running on the remote PCs
 pclink cargo build              run a command there: live output, real exit code
+pclink open Z:\mc\start.bat     run a file on the PC of its drive, in a terminal tab
 pclink connect CODE             connect and mount the drives, then return
 pclink share D:\dev E:\         share the terminal and these folders, print the code
 pclink put FILE [DEST]          pclink get FILE [DEST]
 pclink status [--json]          pclink logs          pclink help
 ```
+
+### Right-click in Explorer
+
+On a PC-Link drive, right-click a `.bat`, `.cmd`, `.exe`, `.ps1`, `.py` or `.jar` file → **Exécuter avec PC-Link**:
+a terminal opens and the file runs **on the PC that owns the drive**, in its own folder. A double-click still runs
+it on your PC. On a folder, **Ouvrir un terminal PC-Link ici** does what it says. Closing the window leaves the
+program running over there. Windows 11 puts these entries under *Afficher plus d'options* (or Shift + right-click).
+They only exist on PC-Link drives, need the terminal to be shared, and leave with the drives.
+
+A command typed on a drive only ever goes to the PC of that drive, even while its link is coming back.
 
 ### Terminals that were already open
 

@@ -177,3 +177,75 @@ pub async fn screen(code: &str, pc: &str, id: u64, line: Option<String>) -> Resu
     }
     Ok(p.screen().contents().trim_end().to_string())
 }
+
+/// What to do with a file or a folder of a mounted drive: a terminal of its PC, in its folder, that runs it.
+pub async fn start(path: &str) -> Result<crate::ui::shell::Start> {
+    let p = std::path::absolute(path)?;
+    let full = p.to_string_lossy().to_string();
+    let letter = full.chars().next().map(|c| c.to_ascii_uppercase()).filter(|_| full[1..].starts_with(":\\")).context("ce fichier n'est pas sur un disque PC-Link")?;
+    agent::ensure().await?;
+    let mut n = 0;
+    let (pc, os) = loop {
+        let s = agent::state().await;
+        if let Some((l, d)) = s.links.iter().find_map(|l| Some((l, l.drives.iter().find(|d| d.letter == Some(letter))?))) {
+            if let Some(p) = l.pcs.iter().find(|p| l.online && p.name == d.pc) {
+                if !p.terminal {
+                    bail!("{} ne partage que ses fichiers : active « Terminal » dans son partage pour y exécuter des programmes", p.name);
+                }
+                break (p.name.clone(), p.os.clone());
+            }
+        } else if n > 8 && s.links.iter().all(|l| l.online || !l.on) {
+            // Everyone is there, and the drives had time to come: it is not one of them.
+            bail!("{letter}: n'est pas un disque PC-Link");
+        }
+        n += 1;
+        if n > 60 {
+            bail!("{letter}: n'est pas un disque PC-Link, ou son PC ne répond pas");
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    let windows = os.contains("Windows");
+    if p.is_dir() {
+        return Ok(crate::ui::shell::Start { pc, folder: full, ..Default::default() });
+    }
+    let name = p.file_name().context("quel fichier ?")?.to_string_lossy().to_string();
+    let folder = p.parent().context("dossier")?.to_string_lossy().to_string();
+    Ok(crate::ui::shell::Start { pc, shell: if windows { "cmd".into() } else { String::new() }, folder, line: run_line(&name, windows)? })
+}
+
+/// The line that runs `name` from its own folder.
+fn run_line(name: &str, windows: bool) -> Result<String> {
+    // It will be typed: nothing in the name may end the quotes, press a key or be replaced by CMD.
+    if name.chars().any(|c| c.is_control() || if windows { matches!(c, '"' | '%') } else { c == '\'' }) {
+        bail!("le nom « {} » contient un caractère qui empêche de l'exécuter : renomme-le", name.replace(char::is_control, ""));
+    }
+    // "./": some PCs are set not to look for programs in the current folder.
+    let q = if windows { format!("\".\\{name}\"") } else { format!("'./{name}'") };
+    let ext = name.rsplit_once('.').map(|e| e.1.to_ascii_lowercase()).unwrap_or_default();
+    Ok(match (ext.as_str(), windows) {
+        ("ps1", true) => format!("powershell -NoProfile -ExecutionPolicy Bypass -File {q}"),
+        ("jar", _) => format!("java -jar {q}"),
+        ("py", true) => format!("python {q}"),
+        ("py", false) => format!("python3 {q}"),
+        _ => q,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_line;
+    #[test]
+    fn a_file_name_is_typed_as_a_name_only() {
+        let w = |n: &str| run_line(n, true).ok();
+        assert_eq!(w("start.bat").unwrap(), r#"".\start.bat""#);
+        assert_eq!(w("a & calc.bat").unwrap(), r#"".\a & calc.bat""#);
+        assert_eq!(w("l'été.BAT").unwrap(), r#"".\l'été.BAT""#);
+        assert_eq!(w("serveur 1.jar").unwrap(), r#"java -jar ".\serveur 1.jar""#);
+        assert!(w("x.PS1").unwrap().ends_with(r#"-File ".\x.PS1""#));
+        for bad in ["a\rcalc.bat", "a\u{1b}.bat", "%COMSPEC%.bat", "a\".bat"] {
+            assert!(w(bad).is_none(), "{bad:?}");
+        }
+        assert_eq!(run_line("go.sh", false).unwrap(), "'./go.sh'");
+        assert!(run_line("a';calc;'.sh", false).is_err());
+    }
+}

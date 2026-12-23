@@ -208,6 +208,15 @@ impl Agent {
             }
         }
         self.conns.lock().retain(|x| !Arc::ptr_eq(x, c));
+        self.menu();
+    }
+
+    /// The right-click entries of Explorer follow the drives.
+    fn menu(&self) {
+        let conns = self.conns.lock().clone();
+        let mut l: Vec<char> = conns.iter().flat_map(|c| c.drives.lock().values().filter_map(|d| d.info.letter).collect::<Vec<_>>()).collect();
+        l.sort();
+        crate::manage::explorer_menu(&l);
     }
 
     /// Life of one code: connect, watch, reconnect.
@@ -362,6 +371,7 @@ impl Agent {
                     }
                 }
                 c.drives.lock().insert(key, Mounted { info, proxy: px.ok() });
+                self.menu();
             }
         }
     }
@@ -408,6 +418,8 @@ impl Agent {
         let mut cwd = r.local_cwd.chars();
         let letter = if r.pc.is_empty() && h.cwd.is_empty() { cwd.next().map(|c| c.to_ascii_uppercase()).filter(|_| cwd.next() == Some(':')) } else { None };
         let end = Instant::now() + Duration::from_secs(60);
+        // Typed on the drive of a PC: only that PC will do, even while its link is coming back.
+        let owned = letter.filter(|l| conns.iter().any(|c| c.drives.lock().values().any(|d| d.info.letter == Some(*l))));
         loop {
             for c in &conns {
                 let i = c.info.lock().clone();
@@ -415,7 +427,10 @@ impl Agent {
                     continue;
                 }
                 if let Some(d) = letter.and_then(|l| c.drives.lock().values().find(|d| d.info.letter == Some(l)).map(|d| d.info.clone())) {
-                    if i.pcs.iter().any(|p| p.name == d.pc && p.terminal) {
+                    if let Some(p) = i.pcs.iter().find(|p| p.name == d.pc) {
+                        if !p.terminal && matches!(h.op.as_str(), "exec" | "pty") {
+                            bail!("{} ne partage pas son terminal : rien ne peut y être exécuté", p.name);
+                        }
                         h.to = d.pc;
                         h.share = Some(d.share);
                         h.cwd = r.local_cwd[2..].trim_start_matches('\\').into();
@@ -429,7 +444,7 @@ impl Agent {
                     }
                 }
             }
-            if r.pc.is_empty() {
+            if r.pc.is_empty() && owned.is_none() {
                 for c in &conns {
                     let i = c.info.lock().clone();
                     if let Some(p) = i.pcs.iter().find(|p| i.online && p.terminal) {
@@ -703,9 +718,14 @@ pub async fn ensure() -> Result<()> {
 
 /// Stream to a remote PC through the agent.
 pub async fn open(pc: &str, head: Head) -> Result<BoxIo> {
-    ensure().await?;
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    let mut s = door(Req { op: "open".into(), pc: pc.into(), local_cwd: cwd, head, ..Default::default() }).await?;
+    open_from(&cwd, pc, head).await
+}
+
+/// Same, as if it was asked from the folder `cwd` of this PC.
+pub async fn open_from(cwd: &str, pc: &str, head: Head) -> Result<BoxIo> {
+    ensure().await?;
+    let mut s = door(Req { op: "open".into(), pc: pc.into(), local_cwd: cwd.into(), head, ..Default::default() }).await?;
     let v = parse(&read_line(&mut s).await?)?;
     if let Some(e) = v.get("err").and_then(|e| e.as_str()) {
         bail!("{e}");

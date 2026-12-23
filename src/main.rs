@@ -41,6 +41,8 @@ EXÉCUTER (scripts, agents IA)
   pclink exec [options] -- <commande>         si la commande porte le nom d'une commande pclink
       --pc NOM       choisir le PC            --cmd          utiliser CMD au lieu de PowerShell
       --cwd DOSSIER  dossier là-bas           --timeout N    arrêter après N secondes (code 124)
+  pclink open Z:\projet\start.bat            l'exécute sur le PC du disque, dans un terminal
+      (dans l'explorateur : clic droit, « Exécuter avec PC-Link »)
   Depuis un disque monté (Z:\projet), la commande s'exécute dans le même dossier là-bas.
   Code 255 = PC-Link n'a pas pu exécuter la commande.
 
@@ -91,7 +93,7 @@ fn main() {
     #[allow(deprecated)] // ring builds for Windows 7; the traffic itself is protected by Noise
     let _ = rustls::crypto::ring::default_provider().install_default();
     // One-shot commands need no thread pool: they start faster without it.
-    let heavy = matches!(args.first().map(|s| s.as_str()), None | Some("serve" | "agent" | "terminal" | "panel" | "t"));
+    let heavy = matches!(args.first().map(|s| s.as_str()), None | Some("serve" | "agent" | "terminal" | "panel" | "t" | "open"));
     let mut b = if heavy { tokio::runtime::Builder::new_multi_thread() } else { tokio::runtime::Builder::new_current_thread() };
     let rt = b.enable_all().build().expect("runtime");
     let code = match run(&rt, args) {
@@ -212,7 +214,17 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
                 bail!("le terminal s'ouvre dans une vraie console. Pour un script : pclink <commande>");
             }
             let mut t = ui::Tui::enter()?;
-            ui::shell::run(rt.handle(), &mut t, rest.first().map(|s| s.as_str()).unwrap_or(""))?;
+            ui::shell::run(rt.handle(), &mut t, rest.first().map(|s| s.as_str()).unwrap_or(""), None)?;
+        }
+        "open" => {
+            if !tty {
+                bail!("« open » s'ouvre dans une vraie console. Pour un script : pclink <commande>");
+            }
+            let s = rt.block_on(cli::start(rest.first().context("usage : pclink open FICHIER (sur un disque PC-Link)")?))?;
+            // Not on the drive: it could not be taken away while this window is open.
+            let _ = std::env::set_current_dir(common::state_dir());
+            let mut t = ui::Tui::enter()?;
+            ui::shell::run(rt.handle(), &mut t, &s.pc.clone(), Some(s))?;
         }
         "exec" | "run" => return exec(rt, rest),
         "put" | "get" => {
