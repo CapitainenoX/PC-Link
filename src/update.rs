@@ -90,15 +90,15 @@ pub fn apply(r: &Release) -> Result<String> {
     let me = std::env::current_exe()?;
     let copies = crate::manage::allowed_copies(); // before the swap: they are found by comparing
     crate::manage::replace_exe(&tmp, &me)?;
-    if crate::manage::installed() && me != crate::manage::installed_exe() {
+    if crate::manage::installed() && !crate::manage::same_path(&me, &crate::manage::installed_exe()) {
         crate::manage::replace_exe(&tmp, &crate::manage::installed_exe())?;
     }
     // The copy used by the automatic start, when PC-Link is not installed.
     let boot = state_dir().join("bin").join("pclink.exe");
-    if boot.is_file() && boot != me {
+    if boot.is_file() && !crate::manage::same_path(&boot, &me) {
         let _ = crate::manage::replace_exe(&tmp, &boot);
     }
-    for c in copies.into_iter().filter(|c| *c != boot && *c != crate::manage::installed_exe()) {
+    for c in copies.into_iter().filter(|c| !crate::manage::same_path(c, &boot) && !crate::manage::same_path(c, &crate::manage::installed_exe())) {
         let _ = crate::manage::replace_exe(&tmp, &c);
     }
     let _ = std::fs::remove_file(&tmp);

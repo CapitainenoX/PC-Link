@@ -110,6 +110,18 @@ fn main() {
     std::process::exit(code);
 }
 
+/// An old copy left somewhere must not show an old PC-Link: run the version this PC uses, right here.
+fn hand_over(args: &[String]) -> Result<Option<i32>> {
+    let Some(exe) = manage::newer_copy() else { return Ok(None) };
+    match std::process::Command::new(&exe).args(args).env("PCLINK_HANDED", "1").status() {
+        Ok(s) => Ok(Some(s.code().unwrap_or(1))),
+        Err(e) => {
+            common::log("client", "WARN", &format!("{} ne démarre pas ({e}), je continue avec {VERSION}", exe.display()));
+            Ok(None)
+        }
+    }
+}
+
 /// Opened by double-click: keep the window open long enough to read the error.
 fn hold_window() {
     #[cfg(windows)]
@@ -194,6 +206,9 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
     let tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
     let Some(cmd) = args.first().cloned() else {
         if tty {
+            if let Some(c) = hand_over(&args)? {
+                return Ok(c);
+            }
             manage::repair();
             ui::panel::run(rt.handle(), 0, None)?;
         } else {
@@ -202,6 +217,9 @@ fn run(rt: &tokio::runtime::Runtime, args: Vec<String>) -> Result<i32> {
         return Ok(0);
     };
     let rest = &args[1..];
+    if matches!(cmd.as_str(), "panel" | "dashboard" | "terminal" | "t" | "open") && let Some(c) = hand_over(&args)? {
+        return Ok(c);
+    }
     match cmd.as_str() {
         "help" | "--help" | "-h" | "/?" => print!("{HELP}"),
         "version" | "--version" | "-V" => println!("pclink {VERSION}"),

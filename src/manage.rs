@@ -21,9 +21,36 @@ pub fn background_exe() -> std::io::Result<PathBuf> {
     Ok(choose(copies, &firewall_rules(), &home(), |p| same(p, &me)).unwrap_or(me))
 }
 
+/// Windows ignores case in paths; the firewall writes them in lower case.
+pub fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || (cfg!(windows) && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase())
+}
+
+/// The version in use on this PC, and where it is.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Current {
+    version: String,
+    exe: PathBuf,
+}
+
+/// Called by the background programs: they are what an update restarts.
+pub fn remember_version() {
+    let Ok(exe) = std::env::current_exe() else { return };
+    if load_json::<Current>("current.json").is_none_or(|c| !c.exe.is_file() || !crate::update::newer(&c.version, VERSION)) {
+        save_json("current.json", &Current { version: VERSION.into(), exe });
+    }
+}
+
+/// An old copy was started by hand while this PC has a newer PC-Link: that one should open instead.
+pub fn newer_copy() -> Option<PathBuf> {
+    let me = std::env::current_exe().ok()?;
+    let c = load_json::<Current>("current.json")?;
+    (std::env::var_os("PCLINK_HANDED").is_none() && crate::update::newer(&c.version, VERSION) && c.exe.is_file() && !same_path(&c.exe, &me)).then_some(c.exe)
+}
+
 fn same(a: &Path, b: &Path) -> bool {
     let size = |p: &Path| p.metadata().map(|m| m.len()).ok();
-    a == b || (size(a).is_some() && size(a) == size(b) && std::fs::read(a).ok() == std::fs::read(b).ok())
+    same_path(a, b) || (size(a).is_some() && size(a) == size(b) && std::fs::read(a).ok() == std::fs::read(b).ok())
 }
 
 /// The copy the firewall treats best, the first one when equal. If all are blocked, a copy somewhere
@@ -61,7 +88,7 @@ pub fn allowed_copies() -> Vec<PathBuf> {
     if std::env::var_os("PCLINK_HOME").is_some() {
         return vec![]; // a test profile must not touch the real installation
     }
-    allowed(&firewall_rules(), &home()).into_iter().filter(|p| *p != me && same(p, &me)).collect()
+    allowed(&firewall_rules(), &home()).into_iter().filter(|p| !same_path(p, &me) && same(p, &me)).collect()
 }
 
 /// Start another pclink without any window; it survives this one and its terminal.
@@ -235,8 +262,11 @@ pub fn replace_exe(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
     let new = dst.with_extension("new");
     std::fs::copy(src, &new)?;
     let old = dst.exists().then(|| dst.with_extension(format!("old{}", now())));
-    if let Some(old) = &old {
-        std::fs::rename(dst, old)?;
+    if let Some(old) = &old
+        && let Err(e) = std::fs::rename(dst, old)
+    {
+        let _ = std::fs::remove_file(&new);
+        return Err(e.into());
     }
     if let Err(e) = std::fs::rename(&new, dst) {
         // Never leave the PC without its program.

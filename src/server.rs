@@ -1277,6 +1277,9 @@ fn ready_console() -> bool {
 
 fn piped(c: &mut Command) -> &mut Command {
     use std::process::Stdio;
+    if let Ok(e) = crate::manage::background_exe() {
+        c.env("PCLINK_EXE", e);
+    }
     c.env("PCLINK", "1").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     #[cfg(windows)]
     c.creation_flags(0x0800_0000); // no window
@@ -1288,6 +1291,7 @@ fn piped(c: &mut Command) -> &mut Command {
 /// (No double quotes in it: it travels as one -Command argument.)
 const WARM: &str = r"
 $ProgressPreference='SilentlyContinue'
+if($env:PCLINK_EXE){Set-Alias pclink $env:PCLINK_EXE}
 $__u=New-Object System.Text.UTF8Encoding $false
 try{[Console]::OutputEncoding=$__u;[Console]::InputEncoding=$__u}catch{};$OutputEncoding=$__u
 Get-ChildItem -LiteralPath $env:SystemRoot -Filter win.ini|Out-String|Out-Null
@@ -1362,6 +1366,7 @@ pub async fn run(cfg: Config) -> Result<()> {
     let lan = lan.context("réseau indisponible")?;
     let port = lan.local_addr()?.port();
     save_json("server.json", &Running { pid: std::process::id(), port });
+    crate::manage::remember_version();
     log("INFO", format!("PC-Link {VERSION} démarre : {} ({})", cfg.roles(), cfg.shares.join(", ")));
 
     let s2 = st.clone();

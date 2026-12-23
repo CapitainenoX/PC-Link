@@ -94,6 +94,8 @@ mod old {
     use windows_sys::Win32::System::Console::*;
 
     /// A console screen of our own: the user's text is untouched underneath and comes back on exit.
+    /// Except in a terminal of PC-Link: a second screen freezes the hidden console of Windows 7 for good
+    /// (it stops answering as soon as winpty reads it). There we draw over the text and put it back.
     pub struct Console {
         h: HANDLE,
         user: HANDLE,
@@ -102,8 +104,21 @@ mod old {
         rows: u16,
         /// First and last changed row.
         dirty: Option<(u16, u16)>,
+        /// Drawn over the user's screen: what was there, and where.
+        under: Option<Under>,
+        /// Top left corner of the window in the screen.
+        at: (i16, i16),
     }
     unsafe impl Send for Console {}
+
+    struct Under {
+        cells: Vec<CHAR_INFO>,
+        w: u16,
+        rows: u16,
+        at: (i16, i16),
+        cursor: COORD,
+        look: CONSOLE_CURSOR_INFO,
+    }
 
     fn ok(r: i32) -> io::Result<()> {
         if r == 0 { Err(io::Error::last_os_error()) } else { Ok(()) }
@@ -148,13 +163,20 @@ mod old {
                 if user == INVALID_HANDLE_VALUE {
                     return Err(io::Error::last_os_error());
                 }
+                let title: Vec<u16> = "PC-Link\0".encode_utf16().collect();
+                if std::env::var_os("PCLINK").is_some() {
+                    SetConsoleTitleW(title.as_ptr());
+                    let mut c = Console { h: user, user, cells: vec![], w: 0, rows: 0, dirty: None, under: None, at: (0, 0) };
+                    c.fit()?;
+                    c.under = Some(c.look_under()?);
+                    return Ok(c);
+                }
                 let h = CreateConsoleScreenBuffer(GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), CONSOLE_TEXTMODE_BUFFER, std::ptr::null());
                 if h == INVALID_HANDLE_VALUE {
                     return Err(io::Error::last_os_error());
                 }
-                let title: Vec<u16> = "PC-Link\0".encode_utf16().collect();
                 SetConsoleTitleW(title.as_ptr());
-                let mut c = Console { h, user, cells: vec![], w: 0, rows: 0, dirty: None };
+                let mut c = Console { h, user, cells: vec![], w: 0, rows: 0, dirty: None, under: None, at: (0, 0) };
                 ok(SetConsoleActiveScreenBuffer(h))?;
                 // The classic window is 80x25: grow it when the screen has room (best effort).
                 let max = GetLargestConsoleWindowSize(h);
@@ -175,9 +197,36 @@ mod old {
             }
         }
 
+        fn look_under(&self) -> io::Result<Under> {
+            unsafe {
+                let mut look = std::mem::zeroed();
+                ok(GetConsoleCursorInfo(self.h, &mut look))?;
+                let mut u = Under { cells: vec![blank(); self.w as usize * self.rows as usize], w: self.w, rows: self.rows, at: self.at, cursor: self.info()?.dwCursorPosition, look };
+                self.blocks(0, self.rows.saturating_sub(1), |from, size, r| ReadConsoleOutputW(self.h, u.cells[from..].as_mut_ptr(), size, COORD { X: 0, Y: 0 }, r))?;
+                Ok(u)
+            }
+        }
+
+        /// Rows `a` to `z` in pieces of at most 40: Windows 7 refuses more than 64 KB per call.
+        fn blocks(&self, a: u16, z: u16, mut f: impl FnMut(usize, COORD, &mut SMALL_RECT) -> i32) -> io::Result<()> {
+            let mut y = a;
+            while y <= z {
+                let n = (z - y + 1).min(40);
+                let top = self.at.1 + y as i16;
+                let mut r = SMALL_RECT { Left: self.at.0, Top: top, Right: self.at.0 + self.w as i16 - 1, Bottom: top + n as i16 - 1 };
+                ok(f(y as usize * self.w as usize, COORD { X: self.w as i16, Y: n as i16 }, &mut r))?;
+                y += n;
+            }
+            Ok(())
+        }
+
         /// Follow the window's size.
         fn fit(&mut self) -> io::Result<()> {
             let s = self.size()?;
+            if self.h == self.user {
+                let i = self.info()?;
+                self.at = (i.srWindow.Left, i.srWindow.Top);
+            }
             if (s.width, s.height) != (self.w, self.rows) {
                 (self.w, self.rows) = (s.width, s.height);
                 self.cells = vec![blank(); self.w as usize * self.rows as usize];
@@ -190,6 +239,17 @@ mod old {
     impl Drop for Console {
         fn drop(&mut self) {
             unsafe {
+                if let Some(u) = self.under.take() {
+                    // Another size meanwhile: the old text no longer fits, leave a clean window.
+                    if (u.w, u.rows, u.at) == (self.w, self.rows, self.at) { self.cells = u.cells } else { self.cells.fill(blank()) }
+                    self.dirty = Some((0, self.rows.saturating_sub(1)));
+                    let _ = Write::flush(self);
+                    let c = if u.at == self.at && u.rows == self.rows { u.cursor } else { COORD { X: self.at.0, Y: self.at.1 } };
+                    SetConsoleCursorPosition(self.h, c);
+                    SetConsoleCursorInfo(self.h, &u.look);
+                    CloseHandle(self.user);
+                    return;
+                }
                 SetConsoleActiveScreenBuffer(self.user);
                 CloseHandle(self.h);
                 CloseHandle(self.user);
@@ -202,24 +262,20 @@ mod old {
             Ok(b.len())
         }
         fn flush(&mut self) -> io::Result<()> {
-            let Some((a, z)) = self.dirty.take() else { return Ok(()) };
+            let Some((mut a, mut z)) = self.dirty.take() else { return Ok(()) };
             // Something scrolled the window (wheel, cursor): bring it back over what we draw.
             let i = self.info()?;
-            if i.srWindow.Top != 0 || i.srWindow.Left != 0 {
+            if self.h == self.user {
+                // Their screen is long, and the window moved in it: follow, and draw everything there.
+                if (i.srWindow.Left, i.srWindow.Top) != self.at {
+                    self.at = (i.srWindow.Left, i.srWindow.Top);
+                    (a, z) = (0, self.rows.saturating_sub(1));
+                }
+            } else if i.srWindow.Top != 0 || i.srWindow.Left != 0 {
                 let r = SMALL_RECT { Left: 0, Top: 0, Right: i.srWindow.Right - i.srWindow.Left, Bottom: i.srWindow.Bottom - i.srWindow.Top };
                 unsafe { SetConsoleWindowInfo(self.h, 1, &r) };
             }
-            // At most 40 rows at a time: Windows 7 refuses more than 64 KB per call.
-            let mut y = a;
-            while y <= z {
-                let n = (z - y + 1).min(40);
-                let from = y as usize * self.w as usize;
-                let mut r = SMALL_RECT { Left: 0, Top: y as i16, Right: self.w as i16 - 1, Bottom: (y + n) as i16 - 1 };
-                let size = COORD { X: self.w as i16, Y: n as i16 };
-                ok(unsafe { WriteConsoleOutputW(self.h, self.cells[from..].as_ptr(), size, COORD { X: 0, Y: 0 }, &mut r) })?;
-                y += n;
-            }
-            Ok(())
+            self.blocks(a, z, |from, size, r| unsafe { WriteConsoleOutputW(self.h, self.cells[from..].as_ptr(), size, COORD { X: 0, Y: 0 }, r) })
         }
     }
 
@@ -249,12 +305,12 @@ mod old {
         }
         fn get_cursor_position(&mut self) -> io::Result<Position> {
             let i = self.info()?;
-            Ok(Position { x: i.dwCursorPosition.X as u16, y: i.dwCursorPosition.Y as u16 })
+            Ok(Position { x: (i.dwCursorPosition.X - self.at.0).max(0) as u16, y: (i.dwCursorPosition.Y - self.at.1).max(0) as u16 })
         }
         fn set_cursor_position<P: Into<Position>>(&mut self, p: P) -> io::Result<()> {
             let p = p.into();
             let (x, y) = (p.x.min(self.w.saturating_sub(1)), p.y.min(self.rows.saturating_sub(1)));
-            ok(unsafe { SetConsoleCursorPosition(self.h, COORD { X: x as i16, Y: y as i16 }) })
+            ok(unsafe { SetConsoleCursorPosition(self.h, COORD { X: self.at.0 + x as i16, Y: self.at.1 + y as i16 }) })
         }
         fn clear(&mut self) -> io::Result<()> {
             self.fit()?;

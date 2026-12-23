@@ -631,6 +631,7 @@ pub async fn run() -> Result<()> {
     }
     save_json("agent.json", &Door { pid: std::process::id(), port: l.local_addr()?.port(), token: token.clone() });
     std::thread::spawn(mount::clean_stale);
+    crate::manage::remember_version();
     log("INFO", format!("PC-Link {VERSION} : agent prêt"));
     let mut stop = ag.stop.subscribe();
     loop {

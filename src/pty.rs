@@ -147,7 +147,42 @@ impl Session {
 #[cfg(windows)]
 static OLD: AtomicBool = AtomicBool::new(false);
 
+/// What programs started in our terminals find in their environment.
+fn marks() -> Vec<(&'static str, String)> {
+    let mut v = vec![("PCLINK", "1".to_string())];
+    if let Ok(e) = crate::manage::background_exe() {
+        v.push(("PCLINK_EXE", e.to_string_lossy().to_string()));
+    }
+    v
+}
+
+/// In a terminal, `pclink` is this very program: not an old copy lying in the current folder (CMD looks
+/// there first), and also when PC-Link is not installed. By name only, so nothing else changes.
+fn with_command(argv: &[String]) -> Vec<String> {
+    let mut v = argv.to_vec();
+    if !cfg!(windows) || v.is_empty() {
+        return v;
+    }
+    let shell = std::path::Path::new(&v[0]).file_stem().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default();
+    match shell.as_str() {
+        "cmd" if v.len() == 1 => {
+            // The path comes from the environment: any character is fine in it.
+            let f = crate::common::state_dir().join("terminal.cmd");
+            let t = "@doskey pclink=\"%PCLINK_EXE%\" $*\r\n";
+            if std::fs::read_to_string(&f).is_ok_and(|x| x == t) || std::fs::write(&f, t).is_ok() {
+                v.extend(["/k".into(), f.to_string_lossy().to_string()]);
+            }
+        }
+        "powershell" | "pwsh" if !v.iter().skip(1).any(|a| ["-c", "-f", "-e", "-noe"].iter().any(|k| a.to_lowercase().starts_with(k)) && !a.to_lowercase().starts_with("-ex")) => {
+            v.extend(["-NoExit", "-Command", "Set-Alias pclink $env:PCLINK_EXE"].map(String::from));
+        }
+        _ => {}
+    }
+    v
+}
+
 fn open(argv: &[String], cwd: &std::path::Path, cols: u16, rows: u16) -> Result<Raw> {
+    let argv = &with_command(argv)[..];
     #[cfg(windows)]
     if !has_conpty() || OLD.load(Relaxed) || std::env::var("PCLINK_PTY").is_ok_and(|v| v == "winpty") {
         return winpty::open(argv, cwd, cols, rows);
@@ -188,7 +223,9 @@ fn native(argv: &[String], cwd: &std::path::Path, cols: u16, rows: u16) -> Resul
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
     cmd.env("COLORTERM", "truecolor");
-    cmd.env("PCLINK", "1");
+    for (k, v) in marks() {
+        cmd.env(k, v);
+    }
     let child = pair.slave.spawn_command(cmd)?;
     drop(pair.slave);
     let (reader, writer) = (pair.master.try_clone_reader()?, pair.master.take_writer()?);
@@ -311,9 +348,16 @@ mod winpty {
         let reader = std::fs::OpenOptions::new().read(true).open(conout)?;
         let cmdline = argv.iter().map(|a| if a.contains(' ') { format!("\"{a}\"") } else { a.clone() }).collect::<Vec<_>>().join(" ");
         let (cmdline, cwd) = (w(&cmdline), w(&cwd.to_string_lossy()));
+        let mut env: Vec<(std::ffi::OsString, std::ffi::OsString)> = std::env::vars_os().filter(|(k, _)| !marks().iter().any(|m| k.eq_ignore_ascii_case(m.0))).collect();
+        env.extend(marks().into_iter().map(|(k, v)| (k.into(), v.into())));
+        env.sort_by_key(|(k, _)| k.to_ascii_uppercase());
+        let env: Vec<u16> = {
+            use std::os::windows::ffi::OsStrExt;
+            env.iter().flat_map(|(k, v)| k.encode_wide().chain([b'=' as u16]).chain(v.encode_wide()).chain([0]).collect::<Vec<_>>()).chain([0]).collect()
+        };
         // 1 = keep reading output until the shell is really gone.
         let sc = call!(api, c"winpty_spawn_config_new", (u64, *const u16, *const u16, *const u16, *const u16, *mut P) -> P,
-            1, std::ptr::null(), cmdline.as_ptr(), cwd.as_ptr(), std::ptr::null(), nul);
+            1, std::ptr::null(), cmdline.as_ptr(), cwd.as_ptr(), env.as_ptr(), nul);
         let mut err = 0u32;
         let ok = call!(api, c"winpty_spawn", (P, P, *mut HANDLE, *mut HANDLE, *mut u32, *mut P) -> i32,
             pty, sc, &mut win.process, std::ptr::null_mut(), &mut err, nul);
@@ -348,11 +392,52 @@ mod tests {
             let text = || String::from_utf8_lossy(&s.join().0).to_string();
             wait("prompt", || text().contains("C:\\>"));
             s.resize(100, 30);
+            // Not whatever `pclink` is in the current folder or in PATH.
+            s.input.send(b"doskey /macros\r".to_vec()).unwrap();
+            wait("the pclink command", || text().contains("pclink=\"%PCLINK_EXE%\" $*") || text().contains(&format!("pclink=\"{}\"", std::env::current_exe().unwrap().display())));
             s.input.send(b"set /a 41000+243\r".to_vec()).unwrap();
             wait("output", || text().contains("41243"));
             assert!(!s.done());
             s.input.send(b"exit\r".to_vec()).unwrap();
             wait("end", || ended.load(Relaxed) && s.done());
+        }
+    }
+
+    /// PC-Link used inside one of its own terminals: keys must reach it, on both engines.
+    /// PCLINK_TRY = the program to try, PCLINK_HOME = a test profile.
+    #[test]
+    fn panel_inside_a_terminal() {
+        let Ok(exe) = std::env::var("PCLINK_TRY") else { return };
+        for old in [false, true] {
+            OLD.store(old, Relaxed);
+            let s = Session::start(1, &["cmd.exe".into()], std::path::Path::new("C:\\"), 120, 32, || {}).unwrap();
+            let screen = || {
+                let mut p = crate::ui::term::new_parser(32, 120);
+                p.process(&s.join().0);
+                p.screen().contents()
+            };
+            wait("prompt", || screen().contains("C:\\>"));
+            s.input.send(b"echo --avant--\r".to_vec()).unwrap();
+            std::thread::sleep(Duration::from_millis(500));
+            s.input.send(format!("\"{exe}\"\r").into_bytes()).unwrap();
+            wait("panel", || screen().contains("PC-LINK"));
+            std::thread::sleep(Duration::from_millis(1500));
+            for (k, b) in [("right", "\x1b[C"), ("down", "\x1b[B"), ("3", "3"), ("left", "\x1b[D")] {
+                let (a, raw) = (screen(), s.join().0.len());
+                s.input.send(b.into()).unwrap();
+                std::thread::sleep(Duration::from_millis(1200));
+                let new = String::from_utf8_lossy(&s.join().0[raw..]).to_string();
+                assert!(a != screen() || new.len() > 40, "winpty={old} {k}: nothing moves\n{a}");
+            }
+            println!("{}", screen());
+            // Back to the shell, with what it showed before.
+            s.input.send(b"q".to_vec()).unwrap();
+            std::thread::sleep(Duration::from_millis(700));
+            s.input.send(b"echo %PCLINK%%PCLINK%\r".to_vec()).unwrap();
+            std::thread::sleep(Duration::from_millis(1200));
+            let end = screen();
+            assert!(end.contains("%PCLINK%%PCLINK%") && end.split_whitespace().any(|w| w == "11") && !end.contains("Accueil") && end.matches("--avant--").count() == 2, "winpty={old}: {end:?}");
+            s.kill();
         }
     }
 }
