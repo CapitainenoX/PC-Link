@@ -3,27 +3,59 @@
 use crate::common::*;
 use crate::server::{self, Config, Running, Status};
 use anyhow::{Context, Result, bail};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
-/// Start another pclink without any window; it survives this one and its terminal.
 /// The program that runs in the background, which is the part that uses the network. Windows asks about
 /// the firewall once per file: the portable exe, the installed copy and the one of the automatic start
-/// are the same program, so always run the same file.
+/// are the same program, so always run the same file, and never one the firewall blocks when it allows
+/// another: a blocked PC cannot be reached directly, everything then goes through a slower relay.
 pub fn background_exe() -> std::io::Result<PathBuf> {
     let me = std::env::current_exe()?;
     // A test profile must not run the real installation.
     if std::env::var_os("PCLINK_HOME").is_some() && std::env::var_os("PCLINK_INSTALL_DIR").is_none() {
         return Ok(me);
     }
-    let same = |p: &PathBuf| {
-        let size = |p: &PathBuf| p.metadata().map(|m| m.len()).ok();
-        *p == me || (size(p).is_some() && size(p) == size(&me) && std::fs::read(p).ok() == std::fs::read(&me).ok())
-    };
-    Ok([installed_exe(), state_dir().join("bin").join("pclink.exe")].into_iter().find(same).unwrap_or(me))
+    let copies = [installed_exe(), state_dir().join("bin").join("pclink.exe"), me.clone()].into_iter().filter(|p| same(p, &me)).collect();
+    Ok(choose(copies, &firewall_rules(), |p| same(p, &me)).unwrap_or(me))
 }
 
+fn same(a: &Path, b: &Path) -> bool {
+    let size = |p: &Path| p.metadata().map(|m| m.len()).ok();
+    a == b || (size(a).is_some() && size(a) == size(b) && std::fs::read(a).ok() == std::fs::read(b).ok())
+}
+
+/// The copy the firewall treats best, the first one when equal. If all are blocked, a copy somewhere
+/// else that it allows.
+fn choose(copies: Vec<PathBuf>, rules: &[String], same: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    let rank = |p: &PathBuf| verdict(rules, &p.to_string_lossy()) as u8;
+    let best = copies.into_iter().min_by_key(rank)?;
+    if rank(&best) == Network::Blocked as u8 {
+        return allowed(rules).into_iter().find(|p| same(p)).or(Some(best));
+    }
+    Some(best)
+}
+
+/// Every `pclink.exe` the firewall lets in.
+fn allowed(rules: &[String]) -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = rules.iter().filter_map(|r| r.split('|').find_map(|p| p.strip_prefix("App="))).map(PathBuf::from).collect();
+    v.retain(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("pclink.exe")) && matches!(verdict(rules, &p.to_string_lossy()), Network::Always | Network::Some));
+    v.sort();
+    v.dedup();
+    v
+}
+
+/// The other copies of this very program that the firewall allows: an update must not leave them behind.
+pub fn allowed_copies() -> Vec<PathBuf> {
+    let Ok(me) = std::env::current_exe() else { return vec![] };
+    if std::env::var_os("PCLINK_HOME").is_some() {
+        return vec![]; // a test profile must not touch the real installation
+    }
+    allowed(&firewall_rules()).into_iter().filter(|p| *p != me && same(p, &me)).collect()
+}
+
+/// Start another pclink without any window; it survives this one and its terminal.
 pub fn spawn_background(args: &[&str]) -> Result<()> {
     let mut c = Command::new(background_exe()?);
     c.args(args).current_dir(state_dir()).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
@@ -297,29 +329,32 @@ pub fn check() -> Vec<Check> {
     v
 }
 
-/// What the Windows firewall says about the background program.
+/// What the Windows firewall says about the background program, best first.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Network {
     /// Allowed on every kind of network: Windows will not ask.
     Always,
     /// Allowed on some: Windows asks again on another kind (home, public Wi-Fi).
     Some,
-    Blocked,
     Unknown,
+    Blocked,
 }
 
-#[cfg(windows)]
 pub fn network() -> Network {
-    let Ok(exe) = background_exe() else { return Network::Unknown };
-    verdict(&reg::values(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"), &exe.to_string_lossy())
+    if cfg!(not(windows)) {
+        return Network::Always;
+    }
+    background_exe().map_or(Network::Unknown, |exe| verdict(&firewall_rules(), &exe.to_string_lossy()))
 }
-#[cfg(not(windows))]
-pub fn network() -> Network {
-    Network::Always
+
+fn firewall_rules() -> Vec<String> {
+    #[cfg(windows)]
+    return reg::values(r"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules");
+    #[cfg(not(windows))]
+    vec![]
 }
 
 /// Rules look like "v2.33|Action=Allow|Active=TRUE|Dir=In|Protocol=6|Profile=Public|App=C:\…|Name=…|".
-#[cfg_attr(not(windows), allow(dead_code))]
 fn verdict(rules: &[String], exe: &str) -> Network {
     let mut n = Network::Unknown;
     for r in rules {
@@ -592,5 +627,23 @@ mod tests {
         assert_eq!(ask(&[one, all]), Network::Always);
         assert_eq!(ask(&[all, r"Action=Block|Active=TRUE|Dir=In|Protocol=17|Profile=Public|App=C:\App\pclink.exe"]), Network::Blocked);
         assert_eq!(ask(&[r"Action=Allow|Active=FALSE|Dir=In|App=C:\App\pclink.exe"]), Network::Unknown);
+    }
+
+    #[test]
+    fn the_background_program_is_one_the_firewall_lets_in() {
+        let rule = |act: &str, exe: &str| format!("v2.10|Action={act}|Active=TRUE|Dir=In|App={exe}|Name=x|");
+        let (inst, bin, dl) = (PathBuf::from(r"C:\A\pclink.exe"), PathBuf::from(r"C:\B\pclink.exe"), PathBuf::from(r"C:\D\pclink.exe"));
+        let pick = |c: &[&PathBuf], r: &[String], twin: bool| choose(c.iter().map(|p| p.to_path_buf()).collect(), r, |_| twin).unwrap();
+        // Nothing known: the usual order.
+        assert_eq!(pick(&[&inst, &bin, &dl], &[], true), inst);
+        // Refused in one place, accepted in another.
+        let r = [rule("Block", r"C:\b\pclink.exe"), rule("Allow", r"C:\d\pclink.exe")];
+        assert_eq!(pick(&[&bin, &dl], &r, true), dl);
+        // Started from the refused one (at logon): the accepted copy is found, if it is the same program.
+        assert_eq!(pick(&[&bin], &r, true).to_string_lossy().to_lowercase(), r"c:\d\pclink.exe");
+        assert_eq!(pick(&[&bin], &r, false), bin);
+        // Another program is never taken for a copy, and a refusal wins over a permission.
+        assert_eq!(pick(&[&bin], &[r[0].clone(), rule("Allow", r"C:\d\other.exe")], true), bin);
+        assert_eq!(pick(&[&bin], &[r[0].clone(), r[1].clone(), rule("Block", r"C:\d\pclink.exe")], true), bin);
     }
 }

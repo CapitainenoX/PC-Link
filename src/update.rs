@@ -88,6 +88,7 @@ pub fn apply(r: &Release) -> Result<String> {
         std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
     }
     let me = std::env::current_exe()?;
+    let copies = crate::manage::allowed_copies(); // before the swap: they are found by comparing
     crate::manage::replace_exe(&tmp, &me)?;
     if crate::manage::installed() && me != crate::manage::installed_exe() {
         crate::manage::replace_exe(&tmp, &crate::manage::installed_exe())?;
@@ -96,6 +97,9 @@ pub fn apply(r: &Release) -> Result<String> {
     let boot = state_dir().join("bin").join("pclink.exe");
     if boot.is_file() && boot != me {
         let _ = crate::manage::replace_exe(&tmp, &boot);
+    }
+    for c in copies.into_iter().filter(|c| *c != boot && *c != crate::manage::installed_exe()) {
+        let _ = crate::manage::replace_exe(&tmp, &c);
     }
     let _ = std::fs::remove_file(&tmp);
     DONE.store(true, std::sync::atomic::Ordering::Relaxed);
