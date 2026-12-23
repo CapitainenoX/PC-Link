@@ -54,6 +54,9 @@ pclink put FILE [DEST]          pclink get FILE [DEST]
 pclink status [--json]          pclink logs          pclink help
 ```
 
+In these terminals `pclink` is always the version that shares that PC, installed or not, whatever old copy lies
+in the current folder. An old copy started by hand hands over to the version in use.
+
 ### Right-click in Explorer
 
 On a PC-Link drive, right-click a `.bat`, `.cmd`, `.exe`, `.ps1`, `.py` or `.jar` file → **Exécuter avec PC-Link**:
