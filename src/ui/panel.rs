@@ -971,21 +971,21 @@ impl App {
     }
 
     /// Every code there is to give, whatever the page: this PC's, then the ones of the connected PCs.
-    fn codes(&self) -> Vec<(String, String)> {
-        let mine = self.s.server.iter().filter(|s| !s.code.is_empty()).map(|s| (host_name(), s.code.clone()));
-        mine.chain(self.s.agent.links.iter().filter(|l| !l.code.is_empty()).map(|l| (l.name.clone(), l.code.clone()))).collect()
+    fn codes(&self) -> Vec<(String, String, bool)> {
+        let mine = self.s.server.iter().filter(|s| !s.code.is_empty()).map(|s| (host_name(), s.code.clone(), true));
+        mine.chain(self.s.agent.links.iter().filter(|l| !l.code.is_empty()).map(|l| (l.name.clone(), l.code.clone(), false))).collect()
     }
 
     /// The C key.
     fn copy_code(&mut self) {
         match &self.codes()[..] {
             [] => self.say("Aucun code à copier : partage ce PC ou connecte-toi à un autre", true),
-            [(name, code)] => {
+            [(name, code, _)] => {
                 let ok = copy(code);
                 self.say(if ok { format!("Code de {name} copié") } else { "Copie impossible".into() }, ok);
             }
             all => {
-                let items = all.iter().enumerate().map(|(i, (n, c))| it(n.clone(), if i == 0 && self.s.server.is_some() { "ce PC" } else { "" }, Do::CopyText(c.clone()))).chain([it("Retour", "", Do::Close)]).collect();
+                let items = all.iter().map(|(n, c, mine)| it(n.clone(), if *mine { "ce PC" } else { "" }, Do::CopyText(c.clone()))).chain([it("Retour", "", Do::Close)]).collect();
                 self.pop = Some(Pop::Menu { title: "Copier quel code ?".into(), text: vec!["Il donne accès au PC : envoie-le seulement à quelqu'un de confiance.".into()], items, sel: 0 });
             }
         }
@@ -2076,6 +2076,12 @@ mod tests {
         for n in ["A", "B"] {
             a.s.agent.links.push(LinkInfo { name: n.into(), code: format!("pcl2_{n}"), ..Default::default() });
         }
+        // Sharing is starting, its code is not there yet: none of these is this PC's.
+        a.s.server = Some(server::Status::default());
+        assert!(a.codes().iter().all(|c| !c.2));
+        a.s.server.as_mut().unwrap().code = "pcl2_moi".into();
+        assert!(a.codes()[0].2 && a.codes()[0].1 == "pcl2_moi" && !a.codes()[1].2);
+        a.s.server = None;
         for m in [Mode::Simple, Mode::Medium, Mode::Advanced] {
             a.mode = m;
             for p in m.pages() {

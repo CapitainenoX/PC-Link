@@ -71,7 +71,7 @@ struct App {
 async fn link(key: u64, pc: String, mut id: u64, start: Start, mut size: (u16, u16), mut rx: UnboundedReceiver<In>, ev: UnboundedSender<Ev>) {
     loop {
         let h = Head { op: "pty".into(), id, shell: start.shell.clone(), cols: size.0, rows: size.1, ..Default::default() };
-        let s = if id == 0 && !start.folder.is_empty() { agent::open_from(&start.folder, "", h).await } else { agent::open(&pc, h).await };
+        let s = if id == 0 && !start.folder.is_empty() { agent::open_from(&start.folder, &pc, h).await } else { agent::open(&pc, h).await };
         match s {
             Ok(s) => {
                 let (rd, mut wr) = tokio::io::split(s);

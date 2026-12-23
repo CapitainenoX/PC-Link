@@ -52,6 +52,8 @@ pub struct Req {
     pub drives: bool,
     /// Folder the command was typed in: on a mounted drive, it runs in the same remote folder.
     pub local_cwd: String,
+    /// `local_cwd` must be on a drive of `pc`: any other PC is refused.
+    pub on_drive: bool,
     pub head: Head,
 }
 
@@ -416,10 +418,13 @@ impl Agent {
         }
         let mut h = r.head.clone();
         let mut cwd = r.local_cwd.chars();
-        let letter = if r.pc.is_empty() && h.cwd.is_empty() { cwd.next().map(|c| c.to_ascii_uppercase()).filter(|_| cwd.next() == Some(':')) } else { None };
+        let letter = if (r.pc.is_empty() || r.on_drive) && h.cwd.is_empty() { cwd.next().map(|c| c.to_ascii_uppercase()).filter(|_| cwd.next() == Some(':')) } else { None };
         let end = Instant::now() + Duration::from_secs(60);
         // Typed on the drive of a PC: only that PC will do, even while its link is coming back.
         let owned = letter.filter(|l| conns.iter().any(|c| c.drives.lock().values().any(|d| d.info.letter == Some(*l))));
+        if r.on_drive && owned.is_none() {
+            bail!("ce disque n'est plus connecté");
+        }
         loop {
             for c in &conns {
                 let i = c.info.lock().clone();
@@ -427,6 +432,9 @@ impl Agent {
                     continue;
                 }
                 if let Some(d) = letter.and_then(|l| c.drives.lock().values().find(|d| d.info.letter == Some(l)).map(|d| d.info.clone())) {
+                    if r.on_drive && d.pc != r.pc {
+                        bail!("ce disque est maintenant celui de {} : rien n'a été exécuté", d.pc);
+                    }
                     if let Some(p) = i.pcs.iter().find(|p| p.name == d.pc) {
                         if !p.terminal && matches!(h.op.as_str(), "exec" | "pty") {
                             bail!("{} ne partage pas son terminal : rien ne peut y être exécuté", p.name);
@@ -437,7 +445,7 @@ impl Agent {
                         return Ok((c.clone(), h));
                     }
                 }
-                if !r.pc.is_empty() {
+                if !r.pc.is_empty() && !r.on_drive {
                     if let Some(p) = i.pcs.iter().find(|p| p.name.eq_ignore_ascii_case(&r.pc)) {
                         h.to = p.name.clone();
                         return Ok((c.clone(), h));
@@ -719,13 +727,17 @@ pub async fn ensure() -> Result<()> {
 /// Stream to a remote PC through the agent.
 pub async fn open(pc: &str, head: Head) -> Result<BoxIo> {
     let cwd = std::env::current_dir().map(|p| p.to_string_lossy().to_string()).unwrap_or_default();
-    open_from(&cwd, pc, head).await
+    door_to(Req { pc: pc.into(), local_cwd: cwd, head, ..Default::default() }).await
 }
 
-/// Same, as if it was asked from the folder `cwd` of this PC.
-pub async fn open_from(cwd: &str, pc: &str, head: Head) -> Result<BoxIo> {
+/// In a folder of a drive, and only if that drive is still the one of `pc`.
+pub async fn open_from(folder: &str, pc: &str, head: Head) -> Result<BoxIo> {
+    door_to(Req { pc: pc.into(), local_cwd: folder.into(), on_drive: true, head, ..Default::default() }).await
+}
+
+async fn door_to(r: Req) -> Result<BoxIo> {
     ensure().await?;
-    let mut s = door(Req { op: "open".into(), pc: pc.into(), local_cwd: cwd.into(), head, ..Default::default() }).await?;
+    let mut s = door(Req { op: "open".into(), ..r }).await?;
     let v = parse(&read_line(&mut s).await?)?;
     if let Some(e) = v.get("err").and_then(|e| e.as_str()) {
         bail!("{e}");
